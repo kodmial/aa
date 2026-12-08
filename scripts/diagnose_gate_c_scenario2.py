@@ -93,6 +93,7 @@ import http.client
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -155,6 +156,38 @@ AB_TRIGGER_FILE = "qualification/one_shot_retrieval_ab_553.trigger"
 AB_MARKER_PREFIX = "<!-- aa-one-shot-retrieval-ab-553"
 # Bounded per-call retrieval trace kept in the arm evidence (never text).
 MAX_AB_RETRIEVAL_CALLS = 16
+
+# kodmial/aa#557: the only operational entry point that may start the A/B
+# without a main push. It is an exact owner-only issue comment on #553.
+AB_COMMAND_EVENT = "issue_comment"
+AB_COMMAND_BODY = "/aa-one-shot-ab"
+AB_TERMINAL_STATUSES = frozenset(
+    {
+        AB_STATUS_COMPLETE,
+        AB_STATUS_INCOMPLETE,
+        AB_STATUS_INCONCLUSIVE,
+        AB_STATUS_BLOCKED,
+    }
+)
+AB_ACTIVE_RUN_STATUSES = frozenset({"queued", "in_progress", "waiting", "requested", "pending"})
+AB_WORKFLOW_FILE = "aa-gate-c-scenario2-diagnostic.yml"
+# Real AA campaigns that consume a provider/runtime slot. Explicitly scoped:
+# lightweight reconcilers and lifecycle bookkeeping are not provider work.
+AB_CAMPAIGN_WORKFLOWS = frozenset(
+    {
+        AB_WORKFLOW_FILE,
+        "aa-self-proving-qualification.yml",
+        "aa-real-book-retrieval-qualification.yml",
+        "aa-runtime.yml",
+        "aa-real-book-429-recovery.yml",
+        "aa-self-proving-429-recovery.yml",
+        "aa-gate-c-heldout-bootstrap.yml",
+        "aa-canary.yml",
+    }
+)
+AB_RUN_PAGE_SIZE = 100
+AB_MAX_RUN_PAGES = 20
+AB_MAX_COMMENT_PAGES = 100
 
 # kodmial/aa#424: campaign-level finite operational boundary (ONE ceiling for
 # both probes; there is NO per-answer wall-clock cutoff). Mirrors the AA
@@ -1762,11 +1795,193 @@ def ab_run_marker(run_id: str) -> str:
     return f"{AB_MARKER_PREFIX} run={run_id} -->"
 
 
+def ab_terminal_marker(main_sha: str, config_digest: str, status: str) -> str:
+    """Durable marker for one terminal A/B result (same SHA + config)."""
+    if status not in AB_TERMINAL_STATUSES:
+        raise ValueError("A/B status is not terminal")
+    return f"{AB_MARKER_PREFIX} sha={main_sha} config={config_digest} status={status} -->"
+
+
 def ab_complete_marker(main_sha: str, config_digest: str) -> str:
     """Durable marker for one COMPLETE A/B result (same SHA + config)."""
-    return (
-        f"{AB_MARKER_PREFIX} sha={main_sha} config={config_digest} status={AB_STATUS_COMPLETE} -->"
+    return ab_terminal_marker(main_sha, config_digest, AB_STATUS_COMPLETE)
+
+
+def _is_exact_sha(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+def authorize_one_shot_ab_command(
+    *,
+    event_name: str,
+    issue_number: Any,
+    is_pull_request: bool,
+    actor: str,
+    repository_owner: str,
+    comment_body: str,
+) -> tuple[bool, str]:
+    """Exact owner-only operational command; nothing else may start live work."""
+    if event_name != AB_COMMAND_EVENT:
+        return False, "not-issue-comment-event"
+    try:
+        number = int(issue_number)
+    except (TypeError, ValueError):
+        return False, "invalid-command-issue"
+    if number != AB_ISSUE:
+        return False, "wrong-command-issue"
+    if bool(is_pull_request):
+        return False, "pull-request-comment"
+    if not repository_owner or str(actor or "") != str(repository_owner):
+        return False, "non-owner-actor"
+    if str(comment_body or "") != AB_COMMAND_BODY:
+        return False, "non-exact-command"
+    return True, "authorized"
+
+
+def active_campaign_blocker(
+    runs: list[dict[str, Any]],
+    *,
+    own_run_id: str,
+) -> tuple[bool, str]:
+    """Typed blocker for any other active real AA campaign (fail closed)."""
+    own = str(own_run_id or "")
+    for run in runs:
+        if not isinstance(run, dict):
+            return True, "run-inventory-invalid-entry"
+        if str(run.get("id", "")) == own:
+            continue
+        status = run.get("status")
+        if not isinstance(status, str) or not status:
+            return True, "run-inventory-missing-status"
+        if status not in AB_ACTIVE_RUN_STATUSES:
+            if status == "completed":
+                continue
+            return True, f"run-inventory-unknown-status:{status[:32]}"
+        path = str(run.get("path") or run.get("workflow_path") or "")
+        if not path:
+            return True, "run-inventory-missing-workflow"
+        workflow = path.rsplit("/", 1)[-1]
+        if workflow in AB_CAMPAIGN_WORKFLOWS:
+            return True, f"active-campaign:{workflow}"
+    return False, ""
+
+
+def repeated_command_blocker(
+    runs: list[dict[str, Any]],
+    *,
+    own_run_id: str,
+    comment_id: Any,
+) -> tuple[bool, str]:
+    """A repeated delivery of the same command must never start live work.
+
+    The command id identifies one immutable issue comment. Even if main moved
+    between deliveries, the same comment must not authorize a second live
+    experiment; the controller has to post a fresh command for a new SHA.
+    """
+    try:
+        command_id = int(comment_id)
+    except (TypeError, ValueError):
+        return True, "command-id-unavailable"
+    pattern = re.compile(rf"(?:^|\s)command={command_id}(?:\s|$)")
+    own = str(own_run_id or "")
+    for run in runs:
+        if not isinstance(run, dict):
+            return True, "run-inventory-invalid-entry"
+        if str(run.get("id", "")) == own:
+            continue
+        if str(run.get("event", "")) != AB_COMMAND_EVENT:
+            continue
+        path = str(run.get("path") or "")
+        if path and path.rsplit("/", 1)[-1] != AB_WORKFLOW_FILE:
+            continue
+        title = str(run.get("display_title") or run.get("name") or "")
+        if pattern.search(title):
+            return True, "repeated-command"
+    return False, ""
+
+
+def terminal_ab_evidence_blocker(
+    comments: list[dict[str, Any]],
+    *,
+    main_sha: str,
+    config_digest: str,
+) -> tuple[bool, str]:
+    """Same SHA/config with terminal A/B evidence must not run again."""
+    prefix = f"{AB_MARKER_PREFIX} sha={main_sha} config={config_digest} status="
+    for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        body = comment.get("body")
+        if not isinstance(body, str):
+            continue
+        if any(f"{prefix}{status} -->" in body for status in AB_TERMINAL_STATUSES):
+            return True, "terminal-ab-evidence"
+    return False, ""
+
+
+def ab_preflight_decision(
+    *,
+    event_name: str,
+    issue_number: Any,
+    is_pull_request: bool,
+    actor: str,
+    repository_owner: str,
+    comment_body: str,
+    comment_id: Any,
+    main_sha: str,
+    current_main_sha: str,
+    own_run_id: str,
+    runs: list[dict[str, Any]] | None,
+    runs_reason: str,
+    comments: list[dict[str, Any]] | None,
+    comments_reason: str,
+    config_digest: str,
+) -> dict[str, Any]:
+    """Pure preflight decision: no provider work unless every check passes."""
+    allowed, reason = authorize_one_shot_ab_command(
+        event_name=event_name,
+        issue_number=issue_number,
+        is_pull_request=is_pull_request,
+        actor=actor,
+        repository_owner=repository_owner,
+        comment_body=comment_body,
     )
+    if not allowed:
+        return {"allowed": False, "stage": "command", "reason": reason}
+    if not _is_exact_sha(main_sha) or not _is_exact_sha(current_main_sha):
+        return {"allowed": False, "stage": "sha", "reason": "sha-unavailable"}
+    if main_sha != current_main_sha:
+        return {"allowed": False, "stage": "sha", "reason": "stale-sha"}
+    if runs is None or runs_reason != "ok":
+        return {
+            "allowed": False,
+            "stage": "run-inventory",
+            "reason": runs_reason or "run-inventory-unavailable",
+        }
+    if comments is None or comments_reason != "ok":
+        return {
+            "allowed": False,
+            "stage": "comment-inventory",
+            "reason": comments_reason or "comment-inventory-unavailable",
+        }
+    blocked, reason = repeated_command_blocker(
+        runs,
+        own_run_id=own_run_id,
+        comment_id=comment_id,
+    )
+    if blocked:
+        return {"allowed": False, "stage": "dedupe", "reason": reason}
+    blocked, reason = terminal_ab_evidence_blocker(
+        comments,
+        main_sha=main_sha,
+        config_digest=config_digest,
+    )
+    if blocked:
+        return {"allowed": False, "stage": "dedupe", "reason": reason}
+    blocked, reason = active_campaign_blocker(runs, own_run_id=own_run_id)
+    if blocked:
+        return {"allowed": False, "stage": "campaign", "reason": reason}
+    return {"allowed": True, "stage": "preflight", "reason": "ready"}
 
 
 def expected_ab_env_flag(arm: str) -> str:
@@ -3861,6 +4076,7 @@ def build_ab_report(
     status: str,
     *,
     second_arm_skipped_reason: str = "",
+    blocked_reason: str = "",
 ) -> str:
     """Compact truthful A/B report; evidence only, never qualification."""
     scenario: dict[str, Any] = dict(meta.get("scenario") or {})
@@ -3887,6 +4103,9 @@ def build_ab_report(
         f"- total_real_model_budget_cap_s: {budget.get('total_real_model_budget_cap_s', '')}",
         "",
     ]
+    if blocked_reason:
+        lines.append(f"- preflight_blocked_reason: `{blocked_reason}`")
+        lines.append("")
     for arm in arms:
         lines.extend(_ab_arm_report_lines(arm))
         lines.append("")
@@ -3923,6 +4142,162 @@ def ab_already_complete(
     )
 
 
+def _github_api_payload(path: str, token: str) -> tuple[Any, str]:
+    """Bounded read-only GitHub API helper (typed failure, never raw body)."""
+    if not token:
+        return None, "github-token-unavailable"
+    request = urllib.request.Request(
+        f"{IssueProgressPublisher._API_ROOT}{path}",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15.0) as response:
+            body = response.read()
+    except (OSError, ValueError):
+        return None, "github-api-unavailable"
+    if not body:
+        return None, "github-api-empty-response"
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None, "github-api-invalid-response"
+    return payload, "ok"
+
+
+def fetch_current_main_sha(owner: str, repo: str, token: str) -> tuple[str, str]:
+    """Current exact main HEAD via the API (stale-command rejection)."""
+    payload, reason = _github_api_payload(f"/repos/{owner}/{repo}/git/ref/heads/main", token)
+    if reason != "ok" or not isinstance(payload, dict):
+        return "", reason if reason != "ok" else "main-sha-unavailable"
+    obj = payload.get("object")
+    sha = obj.get("sha") if isinstance(obj, dict) else None
+    if not _is_exact_sha(sha):
+        return "", "main-sha-unavailable"
+    return str(sha), "ok"
+
+
+def fetch_active_ab_campaign_runs(
+    owner: str, repo: str, token: str
+) -> tuple[list[dict[str, Any]] | None, str]:
+    """Paginated inventory of active real AA campaigns (fail closed)."""
+    collected: list[dict[str, Any]] = []
+    for status in sorted(AB_ACTIVE_RUN_STATUSES):
+        page = 1
+        status_collected = 0
+        while True:
+            payload, reason = _github_api_payload(
+                f"/repos/{owner}/{repo}/actions/runs"
+                f"?status={urllib.parse.quote(status)}&per_page={AB_RUN_PAGE_SIZE}&page={page}",
+                token,
+            )
+            if reason != "ok" or not isinstance(payload, dict):
+                return None, reason if reason != "ok" else "run-inventory-unavailable"
+            batch = payload.get("workflow_runs")
+            total = payload.get("total_count")
+            if not isinstance(batch, list) or not isinstance(total, int) or isinstance(total, bool):
+                return None, "run-inventory-unavailable"
+            collected.extend(item for item in batch if isinstance(item, dict))
+            status_collected += len(batch)
+            if len(batch) < AB_RUN_PAGE_SIZE or status_collected >= total:
+                break
+            page += 1
+            if page > AB_MAX_RUN_PAGES:
+                return None, "run-inventory-pagination-guard"
+    return collected, "ok"
+
+
+def fetch_ab_command_runs(
+    owner: str, repo: str, token: str
+) -> tuple[list[dict[str, Any]] | None, str]:
+    """Paginated issue-comment runs of this workflow (repeated-delivery dedupe)."""
+    collected: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        payload, reason = _github_api_payload(
+            f"/repos/{owner}/{repo}/actions/workflows/"
+            f"{AB_WORKFLOW_FILE}/runs"
+            f"?event={AB_COMMAND_EVENT}&per_page={AB_RUN_PAGE_SIZE}&page={page}",
+            token,
+        )
+        if reason != "ok" or not isinstance(payload, dict):
+            return None, reason if reason != "ok" else "run-inventory-unavailable"
+        batch = payload.get("workflow_runs")
+        total = payload.get("total_count")
+        if not isinstance(batch, list) or not isinstance(total, int) or isinstance(total, bool):
+            return None, "run-inventory-unavailable"
+        collected.extend(item for item in batch if isinstance(item, dict))
+        if len(batch) < AB_RUN_PAGE_SIZE or len(collected) >= total:
+            break
+        page += 1
+        if page > AB_MAX_RUN_PAGES:
+            return None, "run-inventory-pagination-guard"
+    return collected, "ok"
+
+
+def fetch_ab_issue_comments(
+    owner: str, repo: str, issue: int, token: str
+) -> tuple[list[dict[str, Any]] | None, str]:
+    """Paginated issue comments for durable terminal A/B evidence."""
+    collected: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        payload, reason = _github_api_payload(
+            f"/repos/{owner}/{repo}/issues/{issue}/comments"
+            f"?per_page={AB_RUN_PAGE_SIZE}&page={page}",
+            token,
+        )
+        if reason != "ok" or not isinstance(payload, list):
+            return None, reason if reason != "ok" else "comment-inventory-unavailable"
+        collected.extend(item for item in payload if isinstance(item, dict))
+        if len(payload) < AB_RUN_PAGE_SIZE:
+            break
+        page += 1
+        if page > AB_MAX_COMMENT_PAGES:
+            return None, "comment-inventory-pagination-guard"
+    return collected, "ok"
+
+
+def _read_json_object(path: str) -> tuple[dict[str, Any] | None, str]:
+    if not path:
+        return None, "event-unavailable"
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None, "event-unavailable"
+    if not isinstance(payload, dict):
+        return None, "event-unavailable"
+    return payload, "ok"
+
+
+def _ab_command_fields(event: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract only identifiers/decision inputs from the trusted event payload."""
+    if not isinstance(event, dict):
+        return {
+            "issue_number": None,
+            "is_pull_request": False,
+            "actor": "",
+            "comment_body": "",
+            "comment_id": None,
+        }
+    issue = event.get("issue")
+    issue_obj = issue if isinstance(issue, dict) else {}
+    comment = event.get("comment")
+    comment_obj = comment if isinstance(comment, dict) else {}
+    sender = event.get("sender")
+    sender_obj = sender if isinstance(sender, dict) else {}
+    return {
+        "issue_number": issue_obj.get("number"),
+        "is_pull_request": issue_obj.get("pull_request") is not None,
+        "actor": str(sender_obj.get("login") or ""),
+        "comment_body": str(comment_obj.get("body") or ""),
+        "comment_id": comment_obj.get("id"),
+    }
+
+
 def _ab_exit_code(status: str) -> int:
     """Truthful process exit code for the A/B status."""
     if status in (AB_STATUS_COMPLETE, AB_STATUS_DEDUPLICATED):
@@ -3949,6 +4324,7 @@ def _write_ab_evidence(
     status: str,
     *,
     second_arm_skipped_reason: str = "",
+    blocked_reason: str = "",
 ) -> tuple[dict[str, Any], str]:
     """Persist result.json + final-report.md and return (result, report)."""
     exit_code = _ab_exit_code(status)
@@ -3960,6 +4336,7 @@ def _write_ab_evidence(
         arms,
         status,
         second_arm_skipped_reason=second_arm_skipped_reason,
+        blocked_reason=blocked_reason,
     )
     (out_dir / "final-report.md").write_text(report + "\n", encoding="utf-8")
     result = {
@@ -3985,11 +4362,187 @@ def _write_ab_evidence(
             "a Gate C PASS/FAIL, not a product PASS and never a speedup claim."
         ),
     }
+    if blocked_reason:
+        result["blocked_reason"] = blocked_reason
+    if meta.get("preflight"):
+        result["preflight"] = meta["preflight"]
     (out_dir / "result.json").write_text(
         json.dumps(result, sort_keys=True, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
     return result, report
+
+
+def _parent_ab_preflight(
+    args: argparse.Namespace,
+    out_dir: Path,
+    allowance: float,
+    token: str,
+) -> int:
+    """Owner-command preflight: reject stale/duplicate/busy before bootstrap."""
+    event_path = str(
+        getattr(args, "ab_event_path", "") or os.environ.get("GITHUB_EVENT_PATH", "") or ""
+    )
+    event, event_reason = _read_json_object(event_path)
+    fields = _ab_command_fields(event)
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    main_sha = str(args.main_sha or git_head_sha())
+    budget = _ab_budget(
+        float(getattr(args, "ab_live_budget_s", DEFAULT_AB_LIVE_BUDGET_S)),
+        float(getattr(args, "ab_preflight_budget_s", DEFAULT_AB_PREFLIGHT_BUDGET_S)),
+        float(getattr(args, "ab_cleanup_reserve_s", DEFAULT_AB_CLEANUP_RESERVE_S)),
+    )
+    config = ab_config_identity(
+        os.environ.get("OPENCODE_MODEL", ""),
+        os.environ.get("OPENCODE_FALLBACK_MODEL", ""),
+        live_budget_s=budget["live_budget_s"],
+        preflight_budget_s=budget["preflight_budget_s"],
+        cleanup_reserve_s=budget["cleanup_reserve_s"],
+    )
+    scenario = ab_scenario_identity()
+    owner = str(getattr(args, "owner", DEFAULT_OWNER))
+    repo = str(getattr(args, "repo", DEFAULT_REPO))
+    issue = int(getattr(args, "ab_issue", AB_ISSUE))
+    run_id = str(args.run_id)
+
+    current_main, current_main_reason = fetch_current_main_sha(owner, repo, token)
+    active_runs, active_reason = fetch_active_ab_campaign_runs(owner, repo, token)
+    command_runs, command_reason = fetch_ab_command_runs(owner, repo, token)
+    comments, comments_reason = fetch_ab_issue_comments(owner, repo, issue, token)
+    if active_runs is not None and command_runs is not None:
+        runs: list[dict[str, Any]] | None = active_runs + command_runs
+        runs_reason = "ok"
+    else:
+        runs = None
+        runs_reason = active_reason if active_reason != "ok" else command_reason
+    if current_main_reason != "ok":
+        current_main_reason = current_main_reason or "main-sha-unavailable"
+
+    if event_reason != "ok":
+        decision: dict[str, Any] = {
+            "allowed": False,
+            "stage": "event",
+            "reason": event_reason,
+        }
+    else:
+        decision = ab_preflight_decision(
+            event_name=event_name,
+            issue_number=fields["issue_number"],
+            is_pull_request=bool(fields["is_pull_request"]),
+            actor=str(fields["actor"]),
+            repository_owner=owner,
+            comment_body=str(fields["comment_body"]),
+            comment_id=fields["comment_id"],
+            main_sha=main_sha,
+            current_main_sha=current_main,
+            own_run_id=run_id,
+            runs=runs,
+            runs_reason=runs_reason,
+            comments=comments,
+            comments_reason=comments_reason,
+            config_digest=str(config["config_digest"]),
+        )
+    preflight = {
+        "schema": "aa-one-shot-ab-preflight/1",
+        "mode": MODE_ONE_SHOT_AB,
+        "entry": "issue-command",
+        "command": AB_COMMAND_BODY,
+        "event": event_name,
+        "issue": issue,
+        "comment_id": fields["comment_id"],
+        "run_id": run_id,
+        "run_url": _run_url(),
+        "main_sha": main_sha,
+        "current_main_sha": current_main,
+        "current_main_reason": current_main_reason,
+        "config_digest": config["config_digest"],
+        "run_inventory": runs_reason,
+        "comment_inventory": comments_reason,
+        "allowed": bool(decision["allowed"]),
+        "stage": str(decision["stage"]),
+        "reason": str(decision["reason"]),
+    }
+    (out_dir / "preflight.json").write_text(
+        json.dumps(preflight, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    if decision["allowed"]:
+        print(
+            json.dumps(
+                {
+                    "mode": MODE_ONE_SHOT_AB,
+                    "stage": preflight["stage"],
+                    "reason": preflight["reason"],
+                    "allowed": True,
+                    "main_sha": main_sha,
+                    "config_digest": config["config_digest"],
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+        return EXIT_OK
+
+    meta: dict[str, Any] = {
+        "schema": AB_SCHEMA_VERSION,
+        "mode": MODE_ONE_SHOT_AB,
+        "main_sha": main_sha,
+        "run_id": run_id,
+        "run_url": _run_url(),
+        "scenario": scenario,
+        "config": config,
+        "budget": budget,
+        "campaign_allowance_s": float(args.campaign_allowance_s),
+        "effective_campaign_allowance_s": allowance,
+        "finalisation_reserve_s": float(args.finalisation_reserve_s),
+        "job_timeout_minutes": float(args.job_timeout_minutes),
+        "per_answer_wall_clock_cutoff_s": None,
+        "preflight": preflight,
+    }
+    reason = str(decision["reason"])
+    result, report = _write_ab_evidence(
+        out_dir,
+        meta,
+        [],
+        AB_STATUS_BLOCKED,
+        blocked_reason=reason,
+    )
+    if token:
+        publisher = IssueProgressPublisher(
+            owner,
+            repo,
+            issue,
+            token,
+            run_id=run_id,
+            marker=ab_run_marker(run_id),
+        )
+        publisher.publish("One-shot retrieval A/B blocked before live work", report, force=True)
+    sink = EventSink(out_dir / "supervisor-events.jsonl", echo=False)
+    sink.emit(
+        "supervisor-ab-preflight-blocked",
+        run_id=run_id,
+        sha=main_sha,
+        stage=preflight["stage"],
+        reason=reason,
+        run_inventory=str(runs_reason),
+        comment_inventory=str(comments_reason),
+    )
+    print(
+        json.dumps(
+            {
+                "mode": MODE_ONE_SHOT_AB,
+                "stage": preflight["stage"],
+                "reason": reason,
+                "allowed": False,
+                "status": result["status"],
+                "exit_code": result["exit_code"],
+                "main_sha": main_sha,
+                "config_digest": config["config_digest"],
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    return int(result["exit_code"])
 
 
 def _parent_ab_main(
@@ -4142,9 +4695,13 @@ def _parent_ab_main(
     )
     if token:
         body = report
-        if status == AB_STATUS_COMPLETE:
+        if status in AB_TERMINAL_STATUSES:
             body = (
-                ab_complete_marker(str(meta["main_sha"]), str(config["config_digest"]))
+                ab_terminal_marker(
+                    str(meta["main_sha"]),
+                    str(config["config_digest"]),
+                    status,
+                )
                 + "\n"
                 + report
             )
@@ -4211,12 +4768,10 @@ def parent_main(args: argparse.Namespace) -> int:
         job_started_epoch=float(args.job_started_epoch),
     )
     if str(getattr(args, "mode", MODE_SCENARIO2)) == MODE_ONE_SHOT_AB:
-        return _parent_ab_main(
-            args,
-            out_dir,
-            allowance,
-            (os.environ.get("GITHUB_TOKEN", "") or "").strip(),
-        )
+        token = (os.environ.get("GITHUB_TOKEN", "") or "").strip()
+        if bool(getattr(args, "ab_preflight_only", False)):
+            return _parent_ab_preflight(args, out_dir, allowance, token)
+        return _parent_ab_main(args, out_dir, allowance, token)
     meta = {
         "schema": SCHEMA_VERSION,
         "main_sha": args.main_sha or git_head_sha(),
@@ -4409,6 +4964,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_AB_CLEANUP_RESERVE_S,
         help="Per-arm cleanup reserve kept inside the live budget.",
+    )
+    parser.add_argument(
+        "--ab-preflight-only",
+        action="store_true",
+        help=(
+            "Validate the owner-only #553 command (SHA, campaign inventory and "
+            "durable evidence) before any expensive bootstrap/provider work."
+        ),
+    )
+    parser.add_argument(
+        "--ab-event-path",
+        default=os.environ.get("GITHUB_EVENT_PATH", ""),
+        help="Trusted Actions event payload for the owner command preflight.",
     )
     parser.add_argument(
         "--probe",
