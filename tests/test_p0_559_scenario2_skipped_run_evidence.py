@@ -281,7 +281,12 @@ def test_exact_fingerprint_and_blocked_code_match_issue_559() -> None:
 
     plan = triage.build_repair_issue_plan(
         triage=outcome,
-        run=source_skipped_run(),
+        run=_run(
+            run_id=SOURCE_RUN_ID,
+            event="push",
+            conclusion="failure",
+            created="2026-12-08T09:50:21Z",
+        ),
         artifact_name=EXPECTED_ARTIFACT_NAME,
         fingerprint_key=key,
         existing_fingerprints=set(),
@@ -330,6 +335,7 @@ def test_open_issue_559_same_fingerprint_never_duplicates() -> None:
         ("push", "cancelled"),
         ("push", "startup_failure"),
         ("push", "stale"),
+        ("push", "action_required"),
     ],
 )
 def test_no_work_completed_runs_cannot_carry_scenario2_evidence(
@@ -337,6 +343,19 @@ def test_no_work_completed_runs_cannot_carry_scenario2_evidence(
 ) -> None:
     run = _run(run_id=1, event=event, conclusion=conclusion)
     assert run.could_carry_scenario2_evidence is False
+
+
+def test_build_repair_issue_plan_never_mints_for_no_work_run() -> None:
+    plan = triage.build_repair_issue_plan(
+        triage=blocked_outcome(),
+        run=source_skipped_run(),
+        artifact_name=EXPECTED_ARTIFACT_NAME,
+        fingerprint_key="EVIDENCE_ARTIFACT_MISSING",
+        existing_fingerprints=set(),
+    )
+    assert plan.should_create is False
+    assert "never mint an evidence-repair issue" in plan.reason
+    assert plan.title == "" and plan.body == ""
 
 
 @pytest.mark.parametrize("conclusion", ["success", "failure", "timed_out"])

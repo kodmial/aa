@@ -30,7 +30,8 @@ diagnostic run inventory and that run's uploaded artifacts) and produces:
 - no-work run exclusion (kodmial/aa#559): the ``issue_comment`` wake-ups
   this workflow receives for ordinary repository comments are recorded as
   skipped scenario2-titled runs. Completed runs that never attempted the
-  diagnostic job (``skipped``/``cancelled``/``startup_failure``/``stale``)
+  diagnostic job
+  (``skipped``/``cancelled``/``startup_failure``/``stale``/``action_required``)
   and any non-command ``issue_comment`` run can never carry scenario2
   evidence, so they are excluded from selection, ancestor backfill and
   missing-run dispatch decisions.
@@ -155,11 +156,17 @@ ACTIVE_RUN_STATUSES: frozenset[str] = frozenset(
 # Completed run conclusions that mean the diagnostic job never attempted
 # scenario #2 work. Actions still records such a run (for example every
 # non-command ``issue_comment`` event passes through the job-level guard as a
-# ``skipped`` run, and queued duplicates can end ``cancelled`` with no jobs),
-# but it can never carry AA-owned diagnostic evidence. Selecting one made the
-# reconciler report a false EVIDENCE_ARTIFACT_MISSING gap (kodmial/aa#559).
+# ``skipped`` run, queued duplicates can end ``cancelled`` with no jobs, and a
+# ``workflow_dispatch`` gated by environment protection/manual approval can
+# complete ``action_required`` with no jobs), but it can never carry AA-owned
+# diagnostic evidence. Selecting one made the reconciler report a false
+# EVIDENCE_ARTIFACT_MISSING gap (kodmial/aa#559).
+#
+# ``neutral`` is deliberately NOT treated as no-work: unlike these terminal
+# conclusions it denotes a completed run whose jobs may have executed (and
+# uploaded evidence), so excluding it could discard real scenario #2 evidence.
 NON_DIAGNOSTIC_CONCLUSIONS: frozenset[str] = frozenset(
-    {"skipped", "cancelled", "startup_failure", "stale"}
+    {"skipped", "cancelled", "startup_failure", "stale", "action_required"}
 )
 
 # Dispatch-bound retry hygiene (idempotent backoff, never terminal pause).
@@ -1151,6 +1158,17 @@ def build_repair_issue_plan(
     fingerprint = repair_fingerprint(
         triage.blocked_code or triage.classification or "unknown", fingerprint_key
     )
+    if not run.could_carry_scenario2_evidence:
+        return RepairIssuePlan(
+            False,
+            fingerprint,
+            fingerprint_key,
+            "",
+            "",
+            (),
+            f"run {run.run_id} is not a scenario2 diagnostic run: "
+            "never mint an evidence-repair issue",
+        )
     if not triage.requires_repair_issue:
         return RepairIssuePlan(
             False,
