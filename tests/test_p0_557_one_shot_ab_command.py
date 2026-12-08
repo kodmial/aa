@@ -197,6 +197,20 @@ def test_workflow_preflight_is_read_only_and_reuses_existing_script(
     assert "workflow_dispatch" not in preflight_block
 
 
+def test_workflow_preflight_publication_flag_uses_comment_result(
+    workflow_text: str,
+) -> None:
+    block = workflow_text.split("Preflight owner one-shot A/B command")[1][:2000]
+    assert "comment_published" in block
+    assert "preflight-published=true" in block
+    # The old existence-only check must not remain as the publication signal.
+    old_check = (
+        "if [ -f diagnostic-scenario2-out/preflight.json ]; then\n"
+        '            echo "preflight-published=true"'
+    )
+    assert old_check not in block
+
+
 def test_comment_body_is_compared_via_env_never_shell_interpolation(
     workflow_text: str,
 ) -> None:
@@ -317,6 +331,22 @@ def test_active_inventory_paginates_each_status_independently(
     assert len(runs) == 500
 
 
+def test_malformed_run_entry_fails_closed(diag: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_payload(path: str, token: str) -> tuple[Any, str]:
+        return {
+            "workflow_runs": [{"id": 1, "status": "in_progress"}, "bad"],
+            "total_count": 2,
+        }, "ok"
+
+    monkeypatch.setattr(diag, "_github_api_payload", fake_payload)
+    runs, reason = diag.fetch_active_ab_campaign_runs("owner", "repo", "token")
+    assert runs is None
+    assert reason == "run-inventory-invalid-entry"
+    command_runs, command_reason = diag.fetch_ab_command_runs("owner", "repo", "token")
+    assert command_runs is None
+    assert command_reason == "run-inventory-invalid-entry"
+
+
 def test_active_real_campaign_blocks_before_live_work(diag: Any) -> None:
     active = [
         {
@@ -405,13 +435,26 @@ def test_terminal_ab_evidence_for_same_sha_and_config_blocks_repeat(diag: Any) -
         diag.AB_STATUS_BLOCKED,
     ):
         marker = diag.ab_terminal_marker(SHA, "abc123", status)
-        decision = _decision(diag, comments=[{"body": marker}])
+        decision = _decision(
+            diag,
+            comments=[{"body": marker, "user": {"login": "github-actions[bot]"}}],
+        )
         assert decision["allowed"] is False
         assert decision["reason"] == "terminal-ab-evidence"
     other_config = diag.ab_terminal_marker(SHA, "different", diag.AB_STATUS_COMPLETE)
     assert _decision(diag, comments=[{"body": other_config}])["allowed"] is True
     other_sha = diag.ab_terminal_marker(OTHER_SHA, "abc123", diag.AB_STATUS_COMPLETE)
     assert _decision(diag, comments=[{"body": other_sha}])["allowed"] is True
+
+
+def test_untrusted_terminal_ab_evidence_cannot_block_the_command(diag: Any) -> None:
+    marker = diag.ab_terminal_marker(SHA, "abc123", diag.AB_STATUS_BLOCKED)
+    forged = {"body": marker, "user": {"login": "outside-contributor"}}
+    assert _decision(diag, comments=[forged])["allowed"] is True
+    trusted_owner = {"body": marker, "user": {"login": "kodmial"}}
+    decision = _decision(diag, comments=[trusted_owner])
+    assert decision["allowed"] is False
+    assert decision["reason"] == "terminal-ab-evidence"
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +489,95 @@ def test_preflight_success_writes_identity_and_starts_no_child(
     assert preflight["entry"] == "issue-command"
     assert preflight["comment_id"] == 777
     assert not (out_dir / "result.json").exists()
+
+
+def test_command_entry_rechecks_preflight_before_live_work(
+    diag: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+    calls: list[str] = []
+
+    def fake_preflight(*args: Any, **kwargs: Any) -> int:
+        calls.append("preflight")
+        return int(diag.EXIT_OK)
+
+    def fake_main(*args: Any, **kwargs: Any) -> int:
+        calls.append("main")
+        return int(diag.EXIT_OK)
+
+    monkeypatch.setattr(diag, "_parent_ab_preflight", fake_preflight)
+    monkeypatch.setattr(diag, "_parent_ab_main", fake_main)
+    args = diag.build_parser().parse_args(
+        ["--mode", "one-shot-ab", "--out-dir", str(tmp_path / "out")]
+    )
+    assert diag.parent_main(args) == diag.EXIT_OK
+    assert calls == ["preflight", "main"]
+
+
+def test_command_entry_stops_before_live_work_when_recheck_blocks(
+    diag: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+    calls: list[str] = []
+
+    def fake_preflight(*args: Any, **kwargs: Any) -> int:
+        calls.append("preflight")
+        return int(diag.EXIT_BOOTSTRAP_FAILED)
+
+    def fake_main(*args: Any, **kwargs: Any) -> int:
+        calls.append("main")
+        return int(diag.EXIT_OK)
+
+    monkeypatch.setattr(diag, "_parent_ab_preflight", fake_preflight)
+    monkeypatch.setattr(diag, "_parent_ab_main", fake_main)
+    args = diag.build_parser().parse_args(
+        ["--mode", "one-shot-ab", "--out-dir", str(tmp_path / "out")]
+    )
+    assert diag.parent_main(args) == diag.EXIT_BOOTSTRAP_FAILED
+    assert calls == ["preflight"]
+
+
+@pytest.mark.parametrize(("published", "expected"), [(True, True), (False, False)])
+def test_preflight_publication_flag_reflects_api_result(
+    diag: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    published: bool,
+    expected: bool,
+) -> None:
+    event = _event_file(tmp_path)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+    monkeypatch.setenv("OPENCODE_MODEL", "provider/primary")
+    monkeypatch.setenv("OPENCODE_FALLBACK_MODEL", "provider/fallback")
+    _patch_inventory(
+        diag,
+        monkeypatch,
+        active=[
+            {
+                "id": 9,
+                "status": "in_progress",
+                "path": ".github/workflows/aa-runtime.yml",
+            }
+        ],
+    )
+
+    class FakePublisher:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def publish(self, *args: Any, **kwargs: Any) -> bool:
+            return published
+
+    monkeypatch.setattr(diag, "IssueProgressPublisher", FakePublisher)
+    args = _preflight_args(diag, tmp_path, event)
+    out_dir = pathlib.Path(args.out_dir)
+    out_dir.mkdir(parents=True)
+    exit_code = diag._parent_ab_preflight(args, out_dir, 1800.0, "token")
+    assert exit_code == diag.EXIT_BOOTSTRAP_FAILED
+    preflight = json.loads((out_dir / "preflight.json").read_text(encoding="utf-8"))
+    assert preflight["comment_published"] is expected
+    result = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
+    assert result["preflight"]["comment_published"] is expected
 
 
 @pytest.mark.parametrize(
@@ -498,7 +630,12 @@ def test_blocked_preflight_publishes_typed_result_without_live_work(
     elif setup == "terminal":
         status = diag.AB_STATUS_INCOMPLETE
         digest = diag.ab_config_identity("provider/primary", "provider/fallback")["config_digest"]
-        comments = [{"body": diag.ab_terminal_marker(SHA, digest, status)}]
+        comments = [
+            {
+                "body": diag.ab_terminal_marker(SHA, digest, status),
+                "user": {"login": "github-actions[bot]"},
+            }
+        ]
     elif setup == "inventory":
         active = None
         active_reason = "run-inventory-unavailable"

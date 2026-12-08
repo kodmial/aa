@@ -1905,11 +1905,16 @@ def terminal_ab_evidence_blocker(
     *,
     main_sha: str,
     config_digest: str,
+    trusted_authors: frozenset[str] = frozenset({"github-actions[bot]"}),
 ) -> tuple[bool, str]:
-    """Same SHA/config with terminal A/B evidence must not run again."""
+    """Same SHA/config with trusted terminal A/B evidence must not run again."""
     prefix = f"{AB_MARKER_PREFIX} sha={main_sha} config={config_digest} status="
     for comment in comments:
         if not isinstance(comment, dict):
+            continue
+        user = comment.get("user")
+        author = str(user.get("login") or "") if isinstance(user, dict) else ""
+        if author not in trusted_authors:
             continue
         body = comment.get("body")
         if not isinstance(body, str):
@@ -1975,6 +1980,7 @@ def ab_preflight_decision(
         comments,
         main_sha=main_sha,
         config_digest=config_digest,
+        trusted_authors=frozenset({"github-actions[bot]", repository_owner}),
     )
     if blocked:
         return {"allowed": False, "stage": "dedupe", "reason": reason}
@@ -4200,7 +4206,9 @@ def fetch_active_ab_campaign_runs(
             total = payload.get("total_count")
             if not isinstance(batch, list) or not isinstance(total, int) or isinstance(total, bool):
                 return None, "run-inventory-unavailable"
-            collected.extend(item for item in batch if isinstance(item, dict))
+            if any(not isinstance(item, dict) for item in batch):
+                return None, "run-inventory-invalid-entry"
+            collected.extend(batch)
             status_collected += len(batch)
             if len(batch) < AB_RUN_PAGE_SIZE or status_collected >= total:
                 break
@@ -4229,7 +4237,9 @@ def fetch_ab_command_runs(
         total = payload.get("total_count")
         if not isinstance(batch, list) or not isinstance(total, int) or isinstance(total, bool):
             return None, "run-inventory-unavailable"
-        collected.extend(item for item in batch if isinstance(item, dict))
+        if any(not isinstance(item, dict) for item in batch):
+            return None, "run-inventory-invalid-entry"
+        collected.extend(batch)
         if len(batch) < AB_RUN_PAGE_SIZE or len(collected) >= total:
             break
         page += 1
@@ -4461,11 +4471,15 @@ def _parent_ab_preflight(
         "allowed": bool(decision["allowed"]),
         "stage": str(decision["stage"]),
         "reason": str(decision["reason"]),
+        # Truthful publication flag: true only when the #553 lifecycle comment
+        # was actually accepted by the API. Written before the publish attempt
+        # it would falsely suppress the workflow fallback on an API failure.
+        "comment_published": False,
     }
-    (out_dir / "preflight.json").write_text(
-        json.dumps(preflight, sort_keys=True, indent=2) + "\n", encoding="utf-8"
-    )
     if decision["allowed"]:
+        (out_dir / "preflight.json").write_text(
+            json.dumps(preflight, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+        )
         print(
             json.dumps(
                 {
@@ -4506,6 +4520,7 @@ def _parent_ab_preflight(
         AB_STATUS_BLOCKED,
         blocked_reason=reason,
     )
+    published = False
     if token:
         publisher = IssueProgressPublisher(
             owner,
@@ -4515,7 +4530,19 @@ def _parent_ab_preflight(
             run_id=run_id,
             marker=ab_run_marker(run_id),
         )
-        publisher.publish("One-shot retrieval A/B blocked before live work", report, force=True)
+        published = publisher.publish(
+            "One-shot retrieval A/B blocked before live work", report, force=True
+        )
+    preflight["comment_published"] = bool(published)
+    (out_dir / "preflight.json").write_text(
+        json.dumps(preflight, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    # Keep result.json consistent with the truthful publication flag.
+    result["preflight"] = preflight
+    (out_dir / "result.json").write_text(
+        json.dumps(result, sort_keys=True, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
     sink = EventSink(out_dir / "supervisor-events.jsonl", echo=False)
     sink.emit(
         "supervisor-ab-preflight-blocked",
@@ -4771,6 +4798,12 @@ def parent_main(args: argparse.Namespace) -> int:
         token = (os.environ.get("GITHUB_TOKEN", "") or "").strip()
         if bool(getattr(args, "ab_preflight_only", False)):
             return _parent_ab_preflight(args, out_dir, allowance, token)
+        # The preflight ran before the long bootstrap; re-check exact main and
+        # the campaign inventory immediately before any live provider work.
+        if os.environ.get("GITHUB_EVENT_NAME") == AB_COMMAND_EVENT:
+            recheck = _parent_ab_preflight(args, out_dir, allowance, token)
+            if recheck != EXIT_OK:
+                return recheck
         return _parent_ab_main(args, out_dir, allowance, token)
     meta = {
         "schema": SCHEMA_VERSION,

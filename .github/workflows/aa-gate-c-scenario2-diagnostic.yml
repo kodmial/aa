@@ -303,8 +303,15 @@ jobs:
             --job-started-epoch "${{ steps.sha.outputs.job-start-epoch }}" \
             --out-dir diagnostic-scenario2-out || status=$?
           if [ -f diagnostic-scenario2-out/preflight.json ]; then
-            echo "preflight-published=true" >> "$GITHUB_OUTPUT"
             cat diagnostic-scenario2-out/preflight.json >> "$GITHUB_STEP_SUMMARY" || true
+            # Report publication only when the script's #553 comment was
+            # actually accepted by the API (comment_published=true). Merely
+            # writing preflight.json is not evidence that the comment landed.
+            if python -c 'import json, pathlib, sys; data = json.loads(pathlib.Path("diagnostic-scenario2-out/preflight.json").read_text(encoding="utf-8")); sys.exit(0 if data.get("comment_published") is True else 1)' 2>/dev/null; then
+              echo "preflight-published=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "preflight-published=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "preflight-published=false" >> "$GITHUB_OUTPUT"
           fi
