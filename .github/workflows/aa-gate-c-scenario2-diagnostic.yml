@@ -10,10 +10,14 @@ name: AA Gate C scenario2 diagnostic
 # payload, so a push that changes only the validation entry point is titled
 # mode=one-shot-ab from the start. This lets the reconciler identify the A/B
 # even if the job is cancelled or times out before its artifact upload.
+# kodmial/aa#559: an ordinary issue comment creates a run but is skipped by
+# the job guard, so it must never be titled mode=scenario2. Labeling it
+# ignored keeps the no-work wake-up out of the scenario2 evidence namespace
+# even before the reconciler's skipped/cancelled-run filter applies.
 run-name: >-
   AA scenario2 diagnostic
   target=${{ github.event.inputs.target_sha || github.sha }}
-  mode=${{ github.event.inputs.mode || (github.event_name == 'issue_comment' && github.event.issue.number == 553 && github.event.issue.pull_request == null && github.actor == github.repository_owner && github.event.comment.body == '/aa-one-shot-ab' && 'one-shot-ab') || (github.event_name == 'push' && (contains(toJSON(github.event.commits.*.added), 'qualification/one_shot_retrieval_ab_553.trigger') || contains(toJSON(github.event.commits.*.modified), 'qualification/one_shot_retrieval_ab_553.trigger') || contains(toJSON(github.event.commits.*.removed), 'qualification/one_shot_retrieval_ab_553.trigger') || contains(github.event.head_commit.added, 'qualification/one_shot_retrieval_ab_553.trigger') || contains(github.event.head_commit.modified, 'qualification/one_shot_retrieval_ab_553.trigger') || contains(github.event.head_commit.removed, 'qualification/one_shot_retrieval_ab_553.trigger')) && 'one-shot-ab') || 'scenario2' }}
+  mode=${{ github.event.inputs.mode || (github.event_name == 'issue_comment' && github.event.issue.number == 553 && github.event.issue.pull_request == null && github.actor == github.repository_owner && github.event.comment.body == '/aa-one-shot-ab' && 'one-shot-ab') || (github.event_name == 'issue_comment' && 'ignored') || (github.event_name == 'push' && (contains(toJSON(github.event.commits.*.added), 'qualification/one_shot_retrieval_ab_553.trigger') || contains(toJSON(github.event.commits.*.modified), 'qualification/one_shot_retrieval_ab_553.trigger') || contains(toJSON(github.event.commits.*.removed), 'qualification/one_shot_retrieval_ab_553.trigger') || contains(github.event.head_commit.added, 'qualification/one_shot_retrieval_ab_553.trigger') || contains(github.event.head_commit.modified, 'qualification/one_shot_retrieval_ab_553.trigger') || contains(github.event.head_commit.removed, 'qualification/one_shot_retrieval_ab_553.trigger')) && 'one-shot-ab') || 'scenario2' }}
   command=${{ github.event.comment.id || 'none' }}
 
 # kodmial/aa#418 + kodmial/aa#424 (P0 diagnostic, progress/liveness-driven):
