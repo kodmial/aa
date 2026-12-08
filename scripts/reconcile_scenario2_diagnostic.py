@@ -503,7 +503,7 @@ def _sorted_completed(runs: list[triage.DiagnosticRun]) -> list[triage.Diagnosti
         return (0, 0.0, run.run_id)
 
     return sorted(
-        (run for run in runs if run.is_completed and not run.is_one_shot_ab),
+        (run for run in runs if run.is_completed and run.could_carry_scenario2_evidence),
         key=sort_key,
         reverse=True,
     )

@@ -27,6 +27,13 @@ diagnostic run inventory and that run's uploaded artifacts) and produces:
   never name the requested ``target_sha``). A trusted-author
   ``aa-scenario2-diagnostic-declared`` marker on #419 is only a legacy
   fallback; arbitrary comments never mint identity.
+- no-work run exclusion (kodmial/aa#559): the ``issue_comment`` wake-ups
+  this workflow receives for ordinary repository comments are recorded as
+  skipped scenario2-titled runs. Completed runs that never attempted the
+  diagnostic job (``skipped``/``cancelled``/``startup_failure``/``stale``)
+  and any non-command ``issue_comment`` run can never carry scenario2
+  evidence, so they are excluded from selection, ancestor backfill and
+  missing-run dispatch decisions.
 
 No external LLM/ChatGPT judgement exists anywhere in this control plane,
 and nothing here patches product semantic logic: escalation tasks repair
@@ -143,6 +150,16 @@ SLOW_WORK_THRESHOLDS_S: tuple[float, ...] = (45.0, 75.0, 130.0, 300.0, 900.0)
 # GitHub Actions run statuses that mean the diagnostic is not finished yet.
 ACTIVE_RUN_STATUSES: frozenset[str] = frozenset(
     {"queued", "in_progress", "waiting", "requested", "pending"}
+)
+
+# Completed run conclusions that mean the diagnostic job never attempted
+# scenario #2 work. Actions still records such a run (for example every
+# non-command ``issue_comment`` event passes through the job-level guard as a
+# ``skipped`` run, and queued duplicates can end ``cancelled`` with no jobs),
+# but it can never carry AA-owned diagnostic evidence. Selecting one made the
+# reconciler report a false EVIDENCE_ARTIFACT_MISSING gap (kodmial/aa#559).
+NON_DIAGNOSTIC_CONCLUSIONS: frozenset[str] = frozenset(
+    {"skipped", "cancelled", "startup_failure", "stale"}
 )
 
 # Dispatch-bound retry hygiene (idempotent backoff, never terminal pause).
@@ -285,6 +302,26 @@ class DiagnosticRun:
     def is_one_shot_ab(self) -> bool:
         """True for the validation-only #553 A/B, never a scenario2 run."""
         return self.mode == ONE_SHOT_AB_MODE
+
+    @property
+    def could_carry_scenario2_evidence(self) -> bool:
+        """True only for runs that can possibly hold scenario2 evidence.
+
+        ``issue_comment`` wakes this workflow for every repository comment,
+        but the job-level guard accepts only the exact owner command on
+        issue #553 (which is the one-shot A/B). Every other comment is
+        recorded as a scenario2-titled run whose job is skipped, so it must
+        never win evidence selection. The same applies to completed runs
+        whose conclusion proves no diagnostic job ran: consuming them
+        produced the false EVIDENCE_ARTIFACT_MISSING escalation for run
+        48033495399 (kodmial/aa#559).
+        """
+        if self.is_one_shot_ab:
+            return False
+        if self.event == "issue_comment":
+            return False
+        conclusion = (self.conclusion or "").lower()
+        return not (self.is_completed and conclusion in NON_DIAGNOSTIC_CONCLUSIONS)
 
     @property
     def identity_sha(self) -> str:
@@ -546,7 +583,9 @@ def select_diagnostic_run(
     allowed = normalize_allowed_shas(allowed_shas)
     if not allowed:
         return SelectionDecision("missing", None, "no allowed SHA given: cannot reconcile evidence")
-    matching = [run for run in runs if run.head_sha in allowed and not run.is_one_shot_ab]
+    matching = [
+        run for run in runs if run.head_sha in allowed and run.could_carry_scenario2_evidence
+    ]
     for run in sorted(matching, key=_run_sort_key, reverse=True):
         if run.is_active:
             return SelectionDecision(
@@ -1264,7 +1303,9 @@ def select_declared_run(
     allowed = normalize_allowed_shas(allowed_shas)
     if not allowed:
         return SelectionDecision("missing", None, "no allowed SHA given: cannot reconcile evidence")
-    matching = [run for run in runs if run.declared_sha in allowed and not run.is_one_shot_ab]
+    matching = [
+        run for run in runs if run.declared_sha in allowed and run.could_carry_scenario2_evidence
+    ]
     for run in sorted(matching, key=_run_sort_key, reverse=True):
         if run.is_active:
             return SelectionDecision(
@@ -1386,7 +1427,7 @@ def decide_dispatch(
     for_target = [
         run
         for run in runs
-        if (run.head_sha == sha or run.declared_sha == sha) and not run.is_one_shot_ab
+        if (run.head_sha == sha or run.declared_sha == sha) and run.could_carry_scenario2_evidence
     ]
     if any(run.is_active for run in for_target):
         return DispatchPlan(
@@ -1414,7 +1455,7 @@ def decide_dispatch(
         for run in runs:
             if not run.is_active or run.event != "workflow_dispatch":
                 continue
-            if run.is_one_shot_ab:
+            if not run.could_carry_scenario2_evidence:
                 continue
             # Never attribute a run that positively declared a different
             # target SHA to this attempt.
