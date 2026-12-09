@@ -1,0 +1,44 @@
+name: Cancel one verified orphaned AA run
+on:
+  push:
+    branches:
+      - ops/cancel-orphan-37655533235
+    paths:
+      - .github/workflows/ops-cancel-orphan-37655533235.yml
+permissions:
+  actions: write
+  contents: read
+jobs:
+  cancel:
+    if: github.repository == 'kodmial/aa'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Cancel only the verified October orphan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo=kodmial/aa
+          id=37655533235
+          run="$(gh api "repos/$repo/actions/runs/$id")"
+          echo "$run" | jq '{id,status,head_sha,created_at,updated_at,conclusion}'
+          echo "$run" | jq -e '.id == 37655533235 and .head_sha == "65ce7e5940b2a6e0a6ee945dc98743a96b70c47e" and .created_at == "2026-10-07T16:57:05Z" and .path == ".github/workflows/aa-self-proving-429-recovery.yml"' >/dev/null
+          if [[ "$(echo "$run" | jq -r .status)" == completed ]]; then
+            echo 'Already terminal; no mutation.'
+            exit 0
+          fi
+          echo "$run" | jq -e '.status == "queued" and .updated_at == .created_at' >/dev/null
+          gh api "repos/$repo/actions/runs/$id/jobs" --jq '.total_count' | grep -x 0
+          gh api --method POST "repos/$repo/actions/runs/$id/cancel"
+          for n in {1..10}; do
+            state="$(gh api "repos/$repo/actions/runs/$id" --jq .status)"
+            if [[ "$state" == completed ]]; then
+              gh api "repos/$repo/actions/runs/$id" --jq '{id,status,conclusion}'
+              exit 0
+            fi
+            sleep 3
+          done
+          echo 'Cancellation accepted but terminal state not confirmed.'
+          exit 1
