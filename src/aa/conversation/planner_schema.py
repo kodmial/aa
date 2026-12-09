@@ -19,7 +19,9 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+from aa.meeting_invitation.policy import MeetingObservationEvent
 
 PlannerMode = Literal["conversational", "retrieval"]
 
@@ -54,6 +56,40 @@ class PlanInformationNeed(BaseModel):
     purpose: str = Field(default="")
 
 
+class PlanMeetingObservation(BaseModel):
+    """Typed semantic meeting observation for the current turn (#315/#327).
+
+    The planner interprets the whole dialogue and emits this typed object;
+    ordinary code never derives it from words, punctuation or turn counts.
+    ``relevant`` means a voluntary offer to help find an AA meeting would
+    be genuinely useful now. ``event`` records a specific offer-related
+    user meaning when present (acceptance, decline, attendance, concern).
+    """
+
+    relevant: bool = Field(default=False)
+    event: MeetingObservationEvent = Field(default="none")
+    related_offer_turn_id: str = Field(default="")
+    meeting_format: str = Field(default="")
+    place_query: str = Field(default="")
+
+    @field_validator("event", mode="before")
+    @classmethod
+    def _unknown_event_is_none(cls, value: object) -> object:
+        """Keep an unexpected free-form event fail-safe, never a consent claim."""
+        allowed = {
+            "none",
+            "accepts_offer",
+            "declines_offer",
+            "postpones",
+            "asks_to_find",
+            "expresses_concern",
+            "reports_attendance",
+        }
+        if isinstance(value, str) and value.strip() in allowed:
+            return value.strip()
+        return "none"
+
+
 class QueryPlan(BaseModel):
     """Structured turn-understanding plan produced by the hidden planner."""
 
@@ -71,6 +107,9 @@ class QueryPlan(BaseModel):
     # path applies; it never means pad needs from separate search
     # formulations again.
     information_needs: list[PlanInformationNeed] = Field(default_factory=list)
+    # Typed meeting invitation observation (#315/#327): emitted in the same
+    # existing planner call. Defaults are pure "no observation".
+    meeting: PlanMeetingObservation = Field(default_factory=PlanMeetingObservation)
 
 
 class QueryPlanValidationError(ValueError):
@@ -142,6 +181,38 @@ def normalize_planner_needs(
     return out
 
 
+def normalize_meeting_observation(
+    raw: PlanMeetingObservation | dict[str, Any] | None,
+) -> PlanMeetingObservation:
+    """Trim one typed meeting observation without inventing meaning.
+
+    Empty values stay empty; strings collapse whitespace. An absent or
+    malformed observation becomes the inert default (``relevant=False``,
+    ``event="none"``), so a planner formatting defect never creates consent
+    or a proactive invitation.
+    """
+    if raw is None:
+        return PlanMeetingObservation()
+    if isinstance(raw, dict):
+        try:
+            entry = PlanMeetingObservation.model_validate(raw)
+        except ValidationError:
+            return PlanMeetingObservation()
+    elif isinstance(raw, PlanMeetingObservation):
+        entry = raw
+    else:
+        return PlanMeetingObservation()
+    return PlanMeetingObservation(
+        relevant=bool(entry.relevant),
+        event=entry.event,
+        related_offer_turn_id=" ".join(str(entry.related_offer_turn_id or "").split()).strip()[
+            :128
+        ],
+        meeting_format=" ".join(str(entry.meeting_format or "").split()).strip()[:32],
+        place_query=" ".join(str(entry.place_query or "").split()).strip()[:200],
+    )
+
+
 def validate_query_plan(plan: QueryPlan) -> QueryPlan:
     """Enforce the structural contract on a parsed plan.
 
@@ -177,6 +248,7 @@ def validate_query_plan(plan: QueryPlan) -> QueryPlan:
         if len(need.purpose) > MAX_NEED_PURPOSE_CHARS:
             raise QueryPlanValidationError("information-need purpose exceeds the length budget")
     queries = normalize_queries(list(plan.queries))
+    meeting = normalize_meeting_observation(plan.meeting)
     links = plan.query_need_ids
     if mode == "conversational":
         if queries:
@@ -186,7 +258,11 @@ def validate_query_plan(plan: QueryPlan) -> QueryPlan:
         if needs:
             raise QueryPlanValidationError("conversational plans must carry no information needs")
         return QueryPlan(
-            mode="conversational", resolved_intent="", queries=[], information_needs=[]
+            mode="conversational",
+            resolved_intent="",
+            queries=[],
+            information_needs=[],
+            meeting=meeting,
         )
     if not intent:
         raise QueryPlanValidationError("retrieval plans require a non-empty resolved_intent")
@@ -202,6 +278,7 @@ def validate_query_plan(plan: QueryPlan) -> QueryPlan:
             resolved_intent=intent,
             queries=queries,
             information_needs=needs,
+            meeting=meeting,
         )
     if not isinstance(links, list) or len(links) != len(queries):
         raise QueryPlanValidationError("query_need_ids must parallel queries when present")
@@ -226,6 +303,7 @@ def validate_query_plan(plan: QueryPlan) -> QueryPlan:
         queries=queries,
         query_need_ids=cleaned_links,
         information_needs=needs,
+        meeting=meeting,
     )
 
 
@@ -238,9 +316,11 @@ __all__ = [
     "MIN_NONEMPTY_QUERIES",
     "PLANNER_MAX_ATTEMPTS",
     "PlanInformationNeed",
+    "PlanMeetingObservation",
     "PlannerMode",
     "QueryPlan",
     "QueryPlanValidationError",
+    "normalize_meeting_observation",
     "normalize_planner_needs",
     "normalize_queries",
     "validate_query_plan",

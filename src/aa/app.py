@@ -32,7 +32,7 @@ import os
 import urllib.request
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from aa.config import Settings
 from aa.control.readiness import (
@@ -53,6 +53,12 @@ from aa.conversation.output_limits import (
     envelope_passes,
 )
 from aa.corpus.context import CorpusContext
+from aa.meeting_invitation.policy import (
+    MeetingObservation,
+    MeetingObservationEvent,
+    PolicyContext,
+    decide_action,
+)
 from aa.meeting_invitation.service import MeetingService
 from aa.opencode.errors import OpenCodeError, OpenCodeRateLimitError
 from aa.opencode.runtime import LocalOpenCodeRuntime, OpenCodeConfig, OpenCodeRuntime
@@ -190,6 +196,7 @@ class Application:
         tts_pipeline: TtsPipeline | None = None,
         presentation_classifier: VoicePresentationClassifier | None = None,
         graph_runtime: GraphTurnRuntime | None = None,
+        meeting_service: MeetingService | None = None,
         readiness_publisher: Callable[[str], Awaitable[None]] | None = None,
         runtime_identity: RuntimeIdentity | None = None,
     ) -> None:
@@ -265,7 +272,7 @@ class Application:
         # Meeting wizard flows (issue #327): one live flow per chat, kept
         # for the worker lifetime. A restart rotates callback secrets and
         # generations, so former buttons fail inert as stale.
-        self.meetings = MeetingService()
+        self.meetings = meeting_service or MeetingService()
         self._wire_transport_handlers()
 
     @property
@@ -822,6 +829,10 @@ class Application:
         try:
             result = self.meetings.activate_offer(int(chat_id), int(sent_id))
         except Exception:
+            try:
+                self.meetings.confirm_offer_delivery(int(chat_id), int(sent_id), "failed")
+            except Exception:
+                pass
             return False
         try:
             await self.transport.edit_reply_markup(
@@ -838,6 +849,160 @@ class Application:
         except Exception:
             return False
         return True
+
+    def _meeting_policy_context(self, chat_id: int) -> PolicyContext:
+        """Build the code-owned constraints for one typed observation."""
+        flow = self.meetings.flow_for(int(chat_id))
+        return PolicyContext(
+            invitation_state=flow.state.value if flow is not None else "IDLE",
+            has_pending_offer=self.meetings.has_pending_offer(int(chat_id)),
+            declined_this_session=self.meetings.declined_this_session(int(chat_id)),
+            safety_blocked=False,
+            transport_failed=False,
+            directory_available=self.meetings.directory_available(),
+            already_attends=self.meetings.reported_attendance(int(chat_id)),
+        )
+
+    async def _remove_active_offer_keyboard(self, chat_id: int) -> None:
+        """Remove a live offer keyboard after a typed decline (no chat message)."""
+        flow = self.meetings.flow_for(int(chat_id))
+        if (
+            flow is None
+            or flow.bound_message_id is None
+            or not self.meetings.has_pending_offer(int(chat_id))
+        ):
+            return
+        try:
+            await self.transport.edit_reply_markup(int(chat_id), int(flow.bound_message_id), None)
+        except (TelegramApiError, TelegramEnvelopeError):
+            logger.warning("meeting offer keyboard removal failed")
+        except Exception:
+            logger.warning("meeting offer keyboard removal failed")
+
+    async def _enter_meeting_format(self, chat_id: int) -> None:
+        """Apply one typed acceptance by editing the delivered offer keyboard."""
+        try:
+            outcome = self.meetings.start_format(int(chat_id))
+        except Exception:
+            return
+        if outcome is None or outcome.edit_keyboard is None:
+            return
+        flow = self.meetings.flow_for(int(chat_id))
+        if flow is None or flow.bound_message_id is None:
+            return
+        try:
+            await self.transport.edit_reply_markup(
+                int(chat_id), int(flow.bound_message_id), dict(outcome.edit_keyboard)
+            )
+        except (TelegramApiError, TelegramEnvelopeError):
+            logger.warning("meeting format keyboard edit failed")
+        except Exception:
+            logger.warning("meeting format keyboard edit failed")
+
+    @staticmethod
+    def _delivery_confirmed_for_certificate(
+        receipts: list[dict[str, Any]], certificate_id: str
+    ) -> bool:
+        """Whether one delivery channel fully confirmed this certified answer.
+
+        A split answer is confirmed only when every segment of one channel
+        succeeded. Voice-to-text fallback stays eligible because the failed
+        ``sendVoice`` attempt is a different channel from the confirmed
+        ``sendMessage`` delivery.
+        """
+        by_channel: dict[str, list[str]] = {}
+        for item in receipts:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("certificate_id", "")) != certificate_id:
+                continue
+            channel = str(item.get("channel", "") or "")
+            by_channel.setdefault(channel, []).append(str(item.get("status", "") or ""))
+        return any(
+            statuses and all(status == "confirmed" for status in statuses)
+            for statuses in by_channel.values()
+        )
+
+    async def _maybe_offer_meeting(self, incoming: TelegramIncoming, *, reply: str) -> None:
+        """Offer a voluntary meeting path after one confirmed normal answer.
+
+        The semantic decision is the typed planner observation bound to
+        the currently verified certificate. This helper never inspects
+        user text, never calls a model, and never reuses a decision from
+        another turn: the certificate store is replaced per turn. The
+        offer is sent only after a confirmed transport receipt for the
+        exact certified answer.
+        """
+        runtime = self._graph_runtime
+        if runtime is None or not reply.strip() or is_service_error(reply):
+            return
+        chat_id = int(incoming.chat_id)
+        try:
+            thread = runtime.thread_id(chat_id)
+            store = runtime.last_certificate_for_thread(thread)
+        except Exception:
+            return
+        certificate = store.get("certificate")
+        candidate = store.get("candidate")
+        if not isinstance(certificate, dict) or not isinstance(candidate, dict):
+            return
+        certificate_id = str(certificate.get("certificate_id", "") or "")
+        if not certificate_id:
+            return
+        # Bind the observation to the exact certificate of this turn.
+        if str(store.get("meeting_certificate_id", "") or "") != certificate_id:
+            return
+        if str(candidate.get("text", "") or "") != reply:
+            return
+        try:
+            from aa.conversation.finalization import sha256_text
+
+            if sha256_text(reply) != str(certificate.get("answer_sha256", "") or ""):
+                return
+        except Exception:
+            return
+        raw = store.get("meeting_observation", {})
+        if not isinstance(raw, dict):
+            return
+        event = str(raw.get("event", "none") or "none")
+        if event not in {
+            "none",
+            "accepts_offer",
+            "declines_offer",
+            "postpones",
+            "asks_to_find",
+            "expresses_concern",
+            "reports_attendance",
+        }:
+            return
+        try:
+            observation = MeetingObservation(
+                event=cast(MeetingObservationEvent, event),
+                relevant=bool(raw.get("relevant", False)),
+                related_offer_turn_id=str(raw.get("related_offer_turn_id", "") or ""),
+                meeting_format=str(raw.get("meeting_format", "") or ""),
+                place_query=str(raw.get("place_query", "") or ""),
+            )
+        except Exception:
+            return
+        # A confirmed receipt for this exact certificate is the delivery
+        # proof required before activating any new offer or format step.
+        try:
+            receipts = runtime.last_receipts_for_thread(thread)
+        except Exception:
+            receipts = []
+        if not self._delivery_confirmed_for_certificate(receipts, certificate_id):
+            return
+        if observation.event in ("declines_offer", "postpones"):
+            await self._remove_active_offer_keyboard(chat_id)
+            self.meetings.record_decline(chat_id)
+        elif observation.event == "reports_attendance":
+            self.meetings.record_attendance(chat_id)
+        action = decide_action(observation, self._meeting_policy_context(chat_id))
+        if action == "request_format":
+            await self._enter_meeting_format(chat_id)
+        elif action in ("offer_meeting", "provide_resource"):
+            await self.offer_meeting(chat_id)
 
     async def _handle_new_command(self, incoming: TelegramIncoming) -> None:
         try:
@@ -1053,6 +1218,11 @@ class Application:
     ) -> None:
         """Run :meth:`respond` for one turn and deliver exactly one reply.
 
+        A certified normal turn may additionally emit one optional,
+        model-gated meeting-offer message after the answer's confirmed
+        delivery (issue #327/#562). Emergency, blocked, command and
+        service-error paths never emit an offer.
+
         The typing heartbeat starts immediately after the accepted normal
         turn begins processing and stops only after Telegram confirms final
         outbound delivery (or the turn is definitively aborted with no
@@ -1121,8 +1291,10 @@ class Application:
                     incoming, reply, voice_presentation=voice_presentation
                 )
                 if delivered:
+                    await self._maybe_offer_meeting(incoming, reply=reply)
                     return
             await self._send_text_reply(incoming, reply)
+            await self._maybe_offer_meeting(incoming, reply=reply)
         finally:
             await heartbeat.stop()
 

@@ -231,6 +231,7 @@ def test_planner_schema_field_contract() -> None:
         "queries",
         "query_need_ids",
         "information_needs",
+        "meeting",
     }
     assert MIN_NONEMPTY_QUERIES == 1
     assert MAX_QUERIES == 16
@@ -259,13 +260,27 @@ def test_query_plan_json_schema_derives_from_pydantic() -> None:
     assert "queries" in schema["properties"]
     assert "mode" in schema["properties"]
     assert "resolved_intent" in schema["properties"]
-    assert schema["required"] == ["mode", "resolved_intent", "queries", "information_needs"]
+    assert schema["required"] == [
+        "mode",
+        "resolved_intent",
+        "queries",
+        "information_needs",
+        "meeting",
+    ]
     queries = schema["properties"]["queries"]
     assert queries["items"]["type"] == "string"
     assert queries["items"]["pattern"] == r"\S"
     assert queries["uniqueItems"] is True
     assert "information_needs" in schema["properties"]
-    assert schema["required"] == ["mode", "resolved_intent", "queries", "information_needs"]
+    assert "meeting" in schema["properties"]
+    assert schema["properties"]["meeting"]["$ref"].endswith("PlanMeetingObservation")
+    assert schema["required"] == [
+        "mode",
+        "resolved_intent",
+        "queries",
+        "information_needs",
+        "meeting",
+    ]
 
 
 def test_planner_node_has_no_text_json_machinery() -> None:

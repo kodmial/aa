@@ -17,6 +17,7 @@ from typing import Any, Literal
 from aa.meeting_directory.models import DirectorySnapshot
 from aa.meeting_invitation.callbacks import CallbackCodec, StaleCallbackError
 from aa.meeting_invitation.fsm import (
+    ACTIVE_STATES,
     MAX_CITY_ATTEMPTS,
     MAX_CLARIFY_CHOICES,
     RESULTS_PAGE_SIZE,
@@ -113,6 +114,12 @@ class MeetingService:
         self._seq: dict[int, int] = {}
         self._snapshot_provider = snapshot_provider
         self._clock = clock
+        # Session-scoped semantic constraints (cleared by /new). A typed
+        # decline or attendance report is durable for the worker lifetime
+        # of this chat, so ordinary dialogue never re-offers against the
+        # person's expressed preference.
+        self._declined: set[int] = set()
+        self._attends: set[int] = set()
         # Monotonic token nonce (kodmial/aa#360): every wizard button
         # minted by this service carries a distinct salt even when the
         # frozen test clock (or a same-second production burst) yields
@@ -160,6 +167,73 @@ class MeetingService:
         key = int(chat_id)
         self._generations[key] = int(self._generations.get(key, 0)) + 1
         self._flows.pop(key, None)
+        self._declined.discard(key)
+        self._attends.discard(key)
+
+    def has_pending_offer(self, chat_id: int) -> bool:
+        """Whether an active invitation flow already exists for this chat."""
+        flow = self._flows.get(int(chat_id))
+        return flow is not None and flow.state.value in ACTIVE_STATES
+
+    def declined_this_session(self, chat_id: int) -> bool:
+        """Whether the person declined or postponed an offer this session.
+
+        ``Не сейчас`` at any active step is a refusal: from ``OFFERED`` the
+        flow becomes ``DECLINED`` and from a later step ``CANCELLED``. Both
+        suppress a fresh proactive offer without a new user-initiated reason.
+        """
+        key = int(chat_id)
+        if key in self._declined:
+            return True
+        flow = self._flows.get(key)
+        return flow is not None and flow.state in (MeetingState.DECLINED, MeetingState.CANCELLED)
+
+    def start_format(self, chat_id: int) -> CallbackOutcome | None:
+        """Move one delivered offer to format choice after typed acceptance.
+
+        The planner interprets a text/voice acceptance or an explicit
+        request to find a meeting against the pending offer. This helper
+        applies that typed decision without another model call and without a
+        new chat message: the existing offer keyboard becomes the online /
+        in-person choice.
+        """
+        key = int(chat_id)
+        flow = self._flows.get(key)
+        if flow is None or flow.state != MeetingState.OFFERED or flow.pending_delivery:
+            return None
+        if is_expired(flow, self._now_epoch()):
+            flow.state = MeetingState.EXPIRED
+            flow.updated_at = self._now_epoch()
+            return None
+        outcome = self._enter_format(flow)
+        flow.updated_at = self._now_epoch()
+        outcome.state = flow.state.value
+        return outcome
+
+    def record_decline(self, chat_id: int) -> None:
+        """Record one typed decline/postpone and close any active offer."""
+        key = int(chat_id)
+        self._declined.add(key)
+        flow = self._flows.get(key)
+        if flow is not None and flow.state.value in ACTIVE_STATES:
+            flow.state = (
+                MeetingState.DECLINED
+                if flow.state == MeetingState.OFFERED
+                else MeetingState.CANCELLED
+            )
+            flow.updated_at = self._now_epoch()
+
+    def reported_attendance(self, chat_id: int) -> bool:
+        """Whether this session reports already attending AA meetings."""
+        return int(chat_id) in self._attends
+
+    def record_attendance(self, chat_id: int) -> None:
+        """Record one typed attendance report (no proactive offers after it)."""
+        self._attends.add(int(chat_id))
+
+    def directory_available(self) -> bool:
+        """Whether the verified offline directory snapshot is usable."""
+        return self._snapshot() is not None
 
     def _next_seq(self, chat_id: int) -> int:
         key = int(chat_id)
@@ -622,6 +696,14 @@ class MeetingService:
             note = STALE_TEXT
         elif fallback in ("no_coverage", "no_upcoming_in_window", None):
             note = NO_COVERAGE_TEXT
+        logger.info(
+            "meeting directory fallback",
+            extra={
+                "fallback": str(fallback) if fallback else "directory_only",
+                "meeting_format": meeting_format,
+                "directory_version": version,
+            },
+        )
         flow.state = MeetingState.DONE
         flow.results = ResultsSnapshot(
             place_id=place_id,

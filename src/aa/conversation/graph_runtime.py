@@ -423,9 +423,13 @@ class GraphTurnRuntime:
             final = candidate.text
             try:
                 stored_texts = result.get("response_unit_texts", [])
+                meeting_raw = result.get("meeting_observation", {})
+                meeting_observation = dict(meeting_raw) if isinstance(meeting_raw, dict) else {}
                 self._last_certificates[thread] = {
                     "candidate": candidate.model_dump(mode="json"),
                     "certificate": certificate.model_dump(mode="json"),
+                    "meeting_observation": meeting_observation,
+                    "meeting_certificate_id": certificate.certificate_id,
                     "response_unit_texts": [
                         dict(item) for item in stored_texts if isinstance(item, dict)
                     ]
@@ -703,6 +707,17 @@ class GraphTurnRuntime:
     def last_certificate_for_thread(self, thread: str) -> dict[str, Any]:
         """Return the last certified candidate/certificate for ``thread``."""
         return dict(self._last_certificates.get(thread, {}))
+
+    def last_meeting_observation_for_thread(self, thread: str) -> dict[str, Any]:
+        """Return the semantic meeting observation bound to the last certificate.
+
+        The observation is written only together with a verified
+        certificate for the same turn and lives in the same per-thread
+        store, so a later call can never borrow an older decision.
+        """
+        store = self._last_certificates.get(thread, {})
+        observation = store.get("meeting_observation", {})
+        return dict(observation) if isinstance(observation, dict) else {}
 
     def last_receipts_for_thread(self, thread: str) -> list[dict[str, Any]]:
         """Return the last transport receipts for ``thread`` (provisional vs ack)."""

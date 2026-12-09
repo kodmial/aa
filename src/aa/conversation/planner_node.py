@@ -152,7 +152,7 @@ def query_plan_json_schema() -> dict[str, Any]:
     needs["maxItems"] = MAX_INFORMATION_NEEDS
     properties["information_needs"] = needs
     schema["properties"] = properties
-    schema["required"] = ["mode", "resolved_intent", "queries", "information_needs"]
+    schema["required"] = ["mode", "resolved_intent", "queries", "information_needs", "meeting"]
     return schema
 
 
@@ -360,9 +360,15 @@ PLANNER_TEXT_JSON_SUFFIX = (
     "\n\nReturn ONLY a JSON object with exactly these keys: "
     '{"mode": "conversational"|"retrieval", '
     '"resolved_intent": string, "queries": array of strings, '
-    '"information_needs": [{"need_id": string, "text": string}]}. '
+    '"information_needs": [{"need_id": string, "text": string}], '
+    '"meeting": {"relevant": boolean, "event": string, "related_offer_turn_id": string, '
+    '"meeting_format": string, "place_query": string}}. '
+    "The meeting object is the typed semantic meeting observation for this turn: "
+    "set relevant=true only when a voluntary offer to help find an AA meeting would be "
+    "genuinely useful now; event is one of none, accepts_offer, declines_offer, postpones, "
+    "asks_to_find, expresses_concern, reports_attendance. "
     'Use {"mode": "conversational", "resolved_intent": "", "queries": [], '
-    '"information_needs": []} only for purely conversational turns; a '
+    '"information_needs": [], "meeting": {...}} only for purely conversational turns; a '
     "greeting opener plus a substantive request is retrieval, never "
     "conversational, with the intent and queries focused on the "
     "substantive request; otherwise return "
@@ -847,6 +853,7 @@ async def planner_node(
         "information_needs": [item.model_dump(mode="json") for item in needs],
         "query_need_map": [item.model_dump(mode="json") for item in query_need_map],
         "context_digest": str(resolved.context_digest),
+        "meeting_observation": plan.meeting.model_dump(mode="json"),
     }
     if canonical_dict is not None and not state.get("conversation_context"):
         update["conversation_context"] = canonical_dict
