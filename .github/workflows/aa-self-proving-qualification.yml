@@ -1209,6 +1209,11 @@ jobs:
           SELF_PROVING_LIVE: "1"
           OPENCODE_MODEL: ${{ steps.bot_model.outputs.primary }}
           OPENCODE_FALLBACK_MODEL: ${{ steps.bot_model.outputs.fallback }}
+          # Owner-authorized qualification admission (kodmial/aa#525): the
+          # trusted canary exercises the merged #538 one-shot retrieval path.
+          # Ordinary runtime remains default-off; only qualification opts in
+          # so the canary measures the production path we intend to require.
+          AA_RETRIEVAL_ONE_SHOT_FASTPATH: "1"
         run: |
           set -euo pipefail
           # A validated Gate C checkpoint means these scenarios already ran;
@@ -1294,6 +1299,11 @@ jobs:
           SELF_PROVING_LIVE: "1"
           OPENCODE_MODEL: ${{ steps.bot_model.outputs.primary }}
           OPENCODE_FALLBACK_MODEL: ${{ steps.bot_model.outputs.fallback }}
+          # Keep the exact-main 18-case campaign on the same merged #538
+          # one-shot retrieval path the READY canary just admitted
+          # (kodmial/aa#525). No second retrieval mode is mixed into the
+          # same qualification run.
+          AA_RETRIEVAL_ONE_SHOT_FASTPATH: "1"
           # Independent outer watchdog (kodmial/aa#411): progress markers are
           # persisted here so a preemptive timeout keeps completed scenario
           # diagnostics and Gate E latency samples.
