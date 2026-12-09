@@ -730,6 +730,8 @@ jobs:
           GH_TOKEN: ${{ secrets.TAP_PAT || github.token }}
           AA_CAMPAIGN_SEQ: ${{ inputs.seq }}
           AA_ENABLE_READY_PUBLISH: "1"
+          # Owner-authorized manual test of the merged #538 one-shot retrieval path.
+          AA_RETRIEVAL_ONE_SHOT_FASTPATH: "1"
           # Quality-first runtime now shares bounded 60s/120s Gate E contract.
           # Diagnostic no-limit bypass is disabled to keep runtime and Gate C comparable.
           LOG_LEVEL: INFO
