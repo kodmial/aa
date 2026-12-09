@@ -777,6 +777,60 @@ def _percentile_ms(values: list[float], pct: float) -> float:
     return float(ordered[rank])
 
 
+def retrieval_path_log_fields(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Privacy-safe retrieval-path fields for production logs (kodmial/aa#525).
+
+    The owner needs the actual executed mode, whether the bounded one-shot
+    fast path was attempted, why it fell back, and the retrieval cost
+    split on every ordinary turn. Only typed ids/outcomes/counts/timings
+    are exported; no prompt, query, passage or user text is ever included.
+    """
+    try:
+        raw = dict(metadata or {})
+    except Exception:
+        raw = {}
+
+    def _text(key: str, default: str = "") -> str:
+        value = raw.get(key, default)
+        return str(value if value is not None else default)[:64]
+
+    def _int(key: str, default: int = 0) -> int:
+        value = raw.get(key, default)
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, int):
+            return value
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
+
+    def _float(key: str, default: float = 0.0) -> float:
+        value = raw.get(key, default)
+        if isinstance(value, bool):
+            return float(value)
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "retrieval_mode": _text("retrieval_mode", "legacy") or "legacy",
+        "fastpath_attempted": bool(raw.get("fastpath_attempted", False)),
+        "fallback_reason": _text("fallback_reason"),
+        "retrieval_coverage_status": _text("coverage_status", "unknown") or "unknown",
+        "retrieval_llm_call_count": _int("LLM_call_count"),
+        "retrieval_loop_model_calls": _int("loop_model_calls"),
+        "retrieval_provider_call_count": _int("provider_call_count"),
+        "retrieval_selector_ms": round(_float("selector_ms"), 3),
+        "retrieval_coverage_ms": round(_float("coverage_ms"), 3),
+        "retrieval_total_ms": round(_float("total_ms", _float("latency_ms", 0.0)), 3),
+        "retrieval_pack_tokens": _int("total_tokens", _int("loop_token_estimate")),
+        "retrieval_selected_passages": _int("selected_passages"),
+        "retrieval_typed_stage": _text("typed_stage"),
+    }
+
+
 def _exhausted_pack_for_local_timeout(
     *,
     index: Any,
@@ -2587,6 +2641,7 @@ async def _aretrieve_with_semantic_selection_impl(
         len(selected),
         total,
         coverage_status,
+        extra=retrieval_path_log_fields(metadata),
     )
     return EvidencePack(
         passages=tuple(selected),
@@ -3054,6 +3109,7 @@ async def retrieval_node(
     )
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     over_budget = elapsed_ms > INTERACTIVE_LATENCY_BUDGET_MS
+    _meta: dict[str, Any] = {}
     try:
         _meta = dict(pack.retrieval_metadata or {})
         _preview_map = _meta.get("selection_preview_map", [])
@@ -3098,6 +3154,7 @@ async def retrieval_node(
             "tokens": pack.total_tokens,
             "latency_ms": round(elapsed_ms, 1),
             "over_budget": over_budget,
+            **retrieval_path_log_fields(_meta),
         },
     )
     try:
@@ -3159,6 +3216,7 @@ __all__ = [
     "one_shot_fast_path_enabled",
     "pack_to_state",
     "retrieval_node",
+    "retrieval_path_log_fields",
     "sanitize_retrieval_metadata",
     "selection_context_digest",
     "selection_route_from_metadata",

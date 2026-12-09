@@ -637,6 +637,26 @@ class GraphTurnRuntime:
                 ),
                 "pack_order": str(embedded_d.get("pack_order", "unknown") or "unknown"),
                 "coverage_status": str(embedded_d.get("coverage_status", "unknown") or "unknown"),
+                # Actual executed retrieval path (kodmial/aa#525). These are
+                # bounded typed values/counts/timings only; the owner can see
+                # why a turn used one or more retrieval model calls without
+                # inferring it from an environment flag.
+                "retrieval_mode": str(embedded_d.get("retrieval_mode", "unknown") or "unknown")[
+                    :32
+                ],
+                "fastpath_attempted": bool(embedded_d.get("fastpath_attempted", False)),
+                "fallback_reason": str(embedded_d.get("fallback_reason", "") or "")[:64],
+                "retrieval_llm_call_count": int(embedded_d.get("retrieval_llm_call_count", 0) or 0),
+                "retrieval_selector_ms": float(embedded_d.get("retrieval_selector_ms", 0.0) or 0.0),
+                "retrieval_coverage_ms": float(embedded_d.get("retrieval_coverage_ms", 0.0) or 0.0),
+                "retrieval_total_ms": float(embedded_d.get("retrieval_total_ms", 0.0) or 0.0),
+                "retrieval_pack_tokens": int(embedded_d.get("retrieval_pack_tokens", 0) or 0),
+                "retrieval_provider_call_count": int(
+                    embedded_d.get("retrieval_provider_call_count", 0) or 0
+                ),
+                "adequacy_repair_reason": str(embedded_d.get("adequacy_repair_reason", "") or "")[
+                    :64
+                ],
                 "pack_digest": str(embedded_d.get("pack_digest", "") or ""),
                 "evidence_discovered": int(embedded_d.get("evidence_discovered", 0) or 0),
                 "evidence_previewed": int(embedded_d.get("evidence_previewed", 0) or 0),
@@ -666,6 +686,13 @@ class GraphTurnRuntime:
                     "adequacy_verdict": snapshot["adequacy_verdict"],
                     "failure_category": snapshot["failure_category"],
                     "repair_budget_exceeded": snapshot["repair_budget_exceeded"],
+                    "retrieval_mode": snapshot["retrieval_mode"],
+                    "fastpath_attempted": snapshot["fastpath_attempted"],
+                    "fallback_reason": snapshot["fallback_reason"],
+                    "retrieval_llm_call_count": snapshot["retrieval_llm_call_count"],
+                    "retrieval_total_ms": snapshot["retrieval_total_ms"],
+                    "retrieval_pack_tokens": snapshot["retrieval_pack_tokens"],
+                    "adequacy_repair_reason": snapshot["adequacy_repair_reason"],
                     "latency_ms": snapshot["total_latency_ms"],
                 },
             )

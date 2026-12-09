@@ -2389,6 +2389,24 @@ async def run_v2_answer_turn(
         "pack_digest": _pack_digest,
         "evidence_source_ids": list(_evidence_source_ids),
         "coverage_status": str(_selection_events.get("coverage_status", "unknown") or "unknown"),
+        # Actual executed retrieval path (kodmial/aa#525): the owner needs
+        # the real mode/fallback/call/timing/token split in production
+        # telemetry, not an inference from the feature flag.
+        "retrieval_mode": str(
+            _selection_events.get(
+                "retrieval_mode", "not_requested" if not _selection_events else "legacy"
+            )
+            or "legacy"
+        )[:32],
+        "fastpath_attempted": bool(_selection_events.get("fastpath_attempted", False)),
+        "fallback_reason": str(_selection_events.get("fallback_reason", "") or "")[:64],
+        "retrieval_llm_call_count": int(_selection_events.get("LLM_call_count", 0) or 0),
+        "retrieval_selector_ms": float(_selection_events.get("selector_ms", 0.0) or 0.0),
+        "retrieval_coverage_ms": float(_selection_events.get("coverage_ms", 0.0) or 0.0),
+        "retrieval_total_ms": float(_selection_events.get("total_ms", 0.0) or 0.0),
+        "retrieval_pack_tokens": int(_selection_events.get("total_tokens", 0) or 0),
+        "retrieval_provider_call_count": int(_selection_events.get("provider_call_count", 0) or 0),
+        "adequacy_repair_reason": "",
         "delivery_outcome": "provisional-certified",
         "adequacy_verdict": "unknown",
         "failure_category": "",
@@ -4657,6 +4675,11 @@ async def run_v2_answer_turn(
             and (_adequacy_now.verdict == _ADEQ_FAIL or _judge_demands_regen)
             and pack
         ):
+            telemetry["adequacy_repair_reason"] = (
+                "whole-turn-judge-rejected"
+                if _judge_demands_regen and _adequacy_now.verdict == _ADEQ_PASS
+                else str(_adequacy_now.failure_category or "adequacy-failed")[:64]
+            )
             _regen_prompt = anchored_adequacy_regen_prompt(_resolved_request)
             _regen_units: list[ResponseUnitDraft] = []
             _regen_result: GroundingResult | None = None

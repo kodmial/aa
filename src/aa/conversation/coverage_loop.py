@@ -324,8 +324,22 @@ def coverage_prompt(
     return system, "\n".join(lines)
 
 
-def coverage_schema(need_ids: list[str] | None = None) -> dict[str, Any]:
+def coverage_schema(
+    need_ids: list[str] | None = None, *, require_supporting_quote: bool = False
+) -> dict[str, Any]:
     _ = need_ids
+    required = ["need_id", "covered"]
+    if require_supporting_quote:
+        # The one-shot fast path depends on a verifiable quote. Declaring
+        # the quote/evidence fields in the structured schema (kodmial/aa#525)
+        # removes a common avoidable fallback where a provider omitted them
+        # and the whole legacy selector/coverage loop had to replay.
+        required = [
+            "need_id",
+            "covered",
+            "supporting_passage_ids",
+            "supporting_quote",
+        ]
     return {
         "type": "object",
         "properties": {
@@ -343,7 +357,7 @@ def coverage_schema(need_ids: list[str] | None = None) -> dict[str, Any]:
                         "supporting_quote": {"type": "string"},
                         "missing": {"type": "string"},
                     },
-                    "required": ["need_id", "covered"],
+                    "required": required,
                 },
             }
         },
@@ -603,7 +617,7 @@ async def aassess_coverage(
             raw = await structured(
                 user_text,
                 system=system,
-                schema=coverage_schema(need_ids),
+                schema=coverage_schema(need_ids, require_supporting_quote=require_supporting_quote),
                 retry_count=1,
             )
         else:
