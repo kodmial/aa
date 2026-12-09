@@ -38,6 +38,7 @@ class MeetingObservation:
     """Typed semantic observation for one turn (model-produced)."""
 
     event: MeetingObservationEvent = "none"
+    relevant: bool = False
     related_offer_turn_id: str = ""
     meeting_format: str = ""
     place_query: str = ""
@@ -62,6 +63,11 @@ def decide_action(observation: MeetingObservation, context: PolicyContext) -> Me
         return "none"
     event = observation.event
     if event == "none":
+        # The model owns semantic relevance; code owns consent/safety
+        # constraints. A proactive offer needs both a positive typed
+        # observation and a permitted session state.
+        if bool(observation.relevant) and may_offer(context):
+            return "offer_meeting"
         return "none"
     if event in ("declines_offer", "postpones"):
         return "acknowledge_decline"
@@ -72,8 +78,8 @@ def decide_action(observation: MeetingObservation, context: PolicyContext) -> Me
     if event == "asks_to_find":
         if context.has_pending_offer:
             return "request_format"
-        if context.declined_this_session:
-            return "none"
+        # An explicit new request to find a meeting is a user-initiated
+        # reason and may restart the opt-in path after an earlier decline.
         if not context.directory_available:
             return "none"
         return "provide_resource"
