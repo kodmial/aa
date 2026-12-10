@@ -60,6 +60,7 @@ EXPECTED_PINS = (
     "langgraph==1.2.12",
     "langgraph-checkpoint-sqlite==3.1.1",
     "langmem==0.0.30",
+    "orjson==3.13.0",
     "pydantic==2.13.5",
     "pymorphy3==2.0.6",
     "pymorphy3-dicts-ru==2.4.417150.4580142",

@@ -66,9 +66,13 @@ def _python_command(*args: str) -> tuple[str, ...]:
 
 CANONICAL_SHELL_CHECKS: tuple[GateAShellCheck, ...] = (
     GateAShellCheck("a-shell-aa-check", _python_command("-m", "aa", "--check")),
-    GateAShellCheck("a-shell-pytest", _python_command("-m", "pytest", "-q")),
+    # Static checks are independent prerequisites for interpreting the
+    # aggregate unit suite: the suite also asserts the canonical static
+    # contract, so running it first would misattribute a lint/format defect
+    # to a-shell-pytest and hide the precise repair root.
     GateAShellCheck("a-shell-ruff-check", _python_command("-m", "ruff", "check", ".")),
     GateAShellCheck("a-shell-ruff-format", _python_command("-m", "ruff", "format", "--check", ".")),
+    GateAShellCheck("a-shell-pytest", _python_command("-m", "pytest", "-q")),
     GateAShellCheck("a-shell-mypy", _python_command("-m", "mypy", "src", "tests")),
 )
 
