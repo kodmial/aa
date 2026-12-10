@@ -240,7 +240,10 @@ def coverage_prompt(
         system += (
             " This is the single retrieval coverage decision for this turn. "
             "For every covered need return at least one listed passage id and "
-            "an exact non-empty quote copied from that passage. A quote about "
+            "an exact non-empty quote copied from that passage. Cite every "
+            "passage necessary for the complete answer, including all "
+            "conditions, exceptions and qualifiers, but omit unrelated "
+            "passages: only cited full passages reach answer generation. A quote about "
             "a different subject, an empty quote, or a negation/exception "
             "that contradicts the claimed conclusion never supports coverage. "
             "Never use general knowledge and never emit a final answer or a "

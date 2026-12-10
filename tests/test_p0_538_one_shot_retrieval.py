@@ -476,6 +476,72 @@ async def test_deep_ranked_hits_gt16_and_gt64_are_preserved(monkeypatch: Any) ->
     assert deep_id in metadata["discovered_ids"]
     assert deep_id in metadata["read_ids"]
     assert any(deep_id in passage.child_chunk_ids for passage in pack.passages)
+    # Broad discovery still reaches rank 66, but unrelated passages no
+    # longer inflate the generator and independent verifier inputs.
+    assert len(_passage_texts(model.one_shot_prompts[0])) > len(pack.passages)
+    assert all("DEEP_ANSWER" in passage.exact_text for passage in pack.passages)
+
+
+async def test_one_shot_funnel_keeps_all_cited_full_qualifiers(monkeypatch: Any) -> None:
+    from aa.corpus.budget import estimate_text_tokens
+
+    records = [
+        _record("a:core", section="a", text="MAIN_SUPPORT: complete explanation."),
+        _record("b:qualifier", section="b", text="NEEDED_CONDITION: only with support."),
+        _record("c:second", section="c", text="SECOND_NEED: another answer."),
+        _record("d:unrelated", section="d", text="UNRELATED: background material."),
+    ]
+    index = _index(records)
+    _install_pool(
+        monkeypatch,
+        {item.chunk_id: _fused(item.chunk_id, 100.0 - i) for i, item in enumerate(records)},
+    )
+
+    def _decision(prompt: str, *, one_shot: bool) -> dict[str, Any]:
+        assert one_shot
+        texts = _passage_texts(prompt)
+        ids = {
+            marker: next(pid for pid, body in texts.items() if marker in body)
+            for marker in ("MAIN_SUPPORT", "NEEDED_CONDITION", "SECOND_NEED", "UNRELATED")
+        }
+        return {
+            "needs": [
+                {
+                    "need_id": "need-1",
+                    "covered": True,
+                    "supporting_passage_ids": [ids["MAIN_SUPPORT"], ids["NEEDED_CONDITION"]],
+                    "supporting_quote": "MAIN_SUPPORT",
+                },
+                {
+                    "need_id": "need-2",
+                    "covered": True,
+                    "supporting_passage_ids": [ids["SECOND_NEED"]],
+                    "supporting_quote": "SECOND_NEED",
+                },
+            ]
+        }
+
+    model = _ScriptedModel(one_shot=_decision)
+    monkeypatch.setenv("AA_RETRIEVAL_ONE_SHOT_FASTPATH", "true")
+    pack = await _run_retrieval(
+        monkeypatch,
+        index=index,
+        model=model,
+        needs=[
+            InformationNeed(need_id="need-1", text="MAIN_SUPPORT"),
+            InformationNeed(need_id="need-2", text="SECOND_NEED"),
+        ],
+    )
+    meta = dict(pack.retrieval_metadata or {})
+    assert meta["coverage_status"] == "ready"
+    assert meta["LLM_call_count"] == 1
+    assert set(p.exact_text for p in pack.passages) == {item.text for item in records[:3]}
+    assert pack.total_tokens == sum(estimate_text_tokens(p.exact_text) for p in pack.passages)
+    assert {
+        anchor["passage_id"]
+        for need in meta["coverage_per_need"]
+        for anchor in need["anchors"]
+    } == {p.passage_id for p in pack.passages}
 
 
 async def test_unknown_passage_id_falls_back_after_typed_invalid_evidence(

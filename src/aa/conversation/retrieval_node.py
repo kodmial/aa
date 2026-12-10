@@ -1218,12 +1218,32 @@ async def _try_one_shot_fast_path(
             ):
                 outcome.fallback_reason = "invalid-evidence"
                 return outcome
+        # Discovery remains broad, but the validated model verdict is also
+        # the funnel's selection decision. Only the union of all cited
+        # full canonical passages is needed downstream; never truncate
+        # their text or drop a cited qualifier for any covered need.
+        # The independent answer verifier still checks the resulting pack.
+        cited_ids = {
+            str(anchor.passage_id)
+            for item in verdict.needs
+            for anchor in item.anchors
+        }
+        supported_pack = [
+            passage for passage in selected_pack if passage.passage_id in cited_ids
+        ]
+        if not supported_pack or {p.passage_id for p in supported_pack} != cited_ids:
+            outcome.fallback_reason = "invalid-evidence"
+            return outcome
+        supported_tokens = sum(estimate_text_tokens(p.exact_text) for p in supported_pack)
+        if not 0 < supported_tokens <= total:
+            outcome.fallback_reason = "invalid-evidence"
+            return outcome
         covered_child_ids = {
-            cid for passage in selected_pack for cid in list(passage.child_chunk_ids or ())
+            cid for passage in supported_pack for cid in list(passage.child_chunk_ids or ())
         }
         outcome.ready = True
-        outcome.selected = list(selected_pack)
-        outcome.total = int(total)
+        outcome.selected = supported_pack
+        outcome.total = supported_tokens
         outcome.read_ids = [p.chunk_id for p in previews if p.chunk_id in covered_child_ids]
         outcome.verdict = verdict
         return outcome
@@ -1571,6 +1591,17 @@ async def _aretrieve_with_semantic_selection_impl(
         )
         fastpath_attempted = bool(one_shot.attempted)
         fallback_reason = str(one_shot.fallback_reason or "")
+        # Publish the closed-category outcome immediately, even if a later
+        # fallback or answer repair never completes the turn.
+        logger.info(
+            "one-shot retrieval ready=%s fallback=%s calls=%d elapsed_ms=%.0f passages=%d tokens=%d",
+            one_shot.ready,
+            fallback_reason or "none",
+            one_shot.model_calls,
+            one_shot.duration_ms,
+            len(one_shot.selected or []),
+            one_shot.total,
+        )
         if one_shot.model_calls:
             model_calls += int(one_shot.model_calls)
             cov_ms_total += float(one_shot.duration_ms)
