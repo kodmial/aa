@@ -53,7 +53,7 @@ jobs:
       # Same promoted environment as every AA job kind (issue #429): the
       # runtime image carries the pinned dev toolchain and native deps, so
       # publish runs the exact qualified qualification/code stack.
-      image: ghcr.io/kodmial/aa-runtime@sha256:72802fe8025dc7343e1a4dca3c156b20d7f79bd3bbab52a874628fd248e8c066
+      image: ghcr.io/kodmial/aa-runtime@sha256:edee6652d2accbc3f5f7094158ef4a578ab2399bb066d637b07ebce63159183a
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
