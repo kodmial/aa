@@ -94,6 +94,19 @@ def test_import_time_dependency_closure_is_declared_and_usable() -> None:
     assert '"orjson==3.13.0"' in _read("docker/Dockerfile.aa-runtime")
     assert '"orjson==3.13.0"' in _read("scripts/verify_runtime_image.py")
 
+    # The currently promoted image predates this pin and a rebuilt image is
+    # promoted by a separate reviewed PR. Gate A/B and the live lane must
+    # therefore bootstrap the declared import-time dependency themselves
+    # instead of inheriting the stale image's missing module.
+    workflow = _read(".github/workflows/aa-self-proving-qualification.yml")
+    assert workflow.count('pip install --no-deps "orjson==3.13.0"') == 2
+    assert workflow.count('python -c "import orjson, langmem"') == 2
+    # The runtime cold-miss gate covers the same closure, so the bot job
+    # cannot skip the full install and fail on langmem's undeclared import.
+    runtime_workflow = _read(".github/workflows/aa-runtime.yml")
+    assert '("langmem", "langmem")' in runtime_workflow
+    assert '("orjson", "orjson")' in runtime_workflow
+
     env = dict(os.environ)
     src = str(ROOT / "src")
     env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
