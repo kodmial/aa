@@ -297,6 +297,13 @@ jobs:
           python scripts/verify_runtime_image.py --pins-only
           python scripts/verify_runtime_image.py --tools-only
           pip install -e . --no-deps
+          # Issue #566: the promoted image predates the explicit orjson pin
+          # (langmem imports it without declaring it). The rebuilt image is
+          # promoted by a separate reviewed PR, so bootstrap the declared
+          # import-time dependency here; this is a no-op once the image
+          # carrying the pin is active.
+          pip install --no-deps "orjson==3.13.0"
+          python -c "import orjson, langmem"
           pin="$(cat docker/opencode.version)"
           actual="$(opencode --version)"
           safe_pin="${pin//./\\.}"
@@ -839,7 +846,15 @@ jobs:
       - name: Install worker in prepared environment
         if: ${{ needs.qualify.result == 'success' || needs.qualify.result == 'skipped' }}
         shell: bash
-        run: pip install -e . --no-deps
+        run: |
+          set -euo pipefail
+          pip install -e . --no-deps
+          # Issue #566: same bootstrap as the Gate A/B job. The promoted
+          # image was built before the orjson pin and a rebuilt image is
+          # promoted separately, so the live lane installs the declared
+          # import-time dependency until the image carries it.
+          pip install --no-deps "orjson==3.13.0"
+          python -c "import orjson, langmem"
 
       - name: Restore exact AA conversation models
         id: bot_model

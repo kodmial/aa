@@ -1223,14 +1223,8 @@ async def _try_one_shot_fast_path(
         # full canonical passages is needed downstream; never truncate
         # their text or drop a cited qualifier for any covered need.
         # The independent answer verifier still checks the resulting pack.
-        cited_ids = {
-            str(anchor.passage_id)
-            for item in verdict.needs
-            for anchor in item.anchors
-        }
-        supported_pack = [
-            passage for passage in selected_pack if passage.passage_id in cited_ids
-        ]
+        cited_ids = {str(anchor.passage_id) for item in verdict.needs for anchor in item.anchors}
+        supported_pack = [passage for passage in selected_pack if passage.passage_id in cited_ids]
         if not supported_pack or {p.passage_id for p in supported_pack} != cited_ids:
             outcome.fallback_reason = "invalid-evidence"
             return outcome
@@ -1594,7 +1588,8 @@ async def _aretrieve_with_semantic_selection_impl(
         # Publish the closed-category outcome immediately, even if a later
         # fallback or answer repair never completes the turn.
         logger.info(
-            "one-shot retrieval ready=%s fallback=%s calls=%d elapsed_ms=%.0f passages=%d tokens=%d",
+            "one-shot retrieval ready=%s fallback=%s calls=%d elapsed_ms=%.0f "
+            "passages=%d tokens=%d",
             one_shot.ready,
             fallback_reason or "none",
             one_shot.model_calls,

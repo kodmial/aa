@@ -6,7 +6,8 @@ canary, and the bot runtime preflight:
 
 - Dockerfile pins mirror pyproject.toml (``--pins-only``, no network);
 - ffmpeg OGG/Opus synthetic encode/decode smoke (0.5s synthetic tone only);
-- Python 3.12 plus torch / sherpa-onnx / onnxruntime native imports;
+- Python 3.12 plus torch / sherpa-onnx / onnxruntime native imports and
+  the declared langmem/orjson import-time closure;
 - pinned OpenCode version from docker/opencode.version;
 - public model identity via the existing --check-only prefetch entrypoints
   (never downloads here; bounded cold-miss stays in the workflow steps);
@@ -60,6 +61,7 @@ EXPECTED_PINS = (
     "langgraph==1.2.12",
     "langgraph-checkpoint-sqlite==3.1.1",
     "langmem==0.0.30",
+    "orjson==3.13.0",
     "pydantic==2.13.5",
     "pymorphy3==2.0.6",
     "pymorphy3-dicts-ru==2.4.417150.4580142",
@@ -395,7 +397,10 @@ def check_ffmpeg(*, started_ms: dict[str, int]) -> list[str]:
 def check_native_imports(*, started_ms: dict[str, int]) -> list[str]:
     begin = time.perf_counter()
     errors: list[str] = []
-    for module in ("torch", "sherpa_onnx", "onnxruntime", "faiss"):
+    # Issue #566: langmem 0.0.30 imports orjson at import time but never
+    # declares it. Verify the explicit closure in the actual image so a
+    # rebuilt image cannot regress behind the static pin list.
+    for module in ("torch", "sherpa_onnx", "onnxruntime", "faiss", "orjson", "langmem"):
         try:
             __import__(module)
         except Exception as exc:

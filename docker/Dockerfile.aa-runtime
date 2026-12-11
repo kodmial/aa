@@ -77,6 +77,7 @@ RUN set -eux; \
         "langgraph==1.2.12" \
         "langgraph-checkpoint-sqlite==3.1.1" \
         "langmem==0.0.30" \
+        "orjson==3.13.0" \
         "pydantic==2.13.5" \
         "pymorphy3==2.0.6" \
         "pymorphy3-dicts-ru==2.4.417150.4580142" \
@@ -84,7 +85,7 @@ RUN set -eux; \
         "transformers==4.57.3" \
         "faiss-cpu==1.13.2" \
         "huggingface_hub>=0.23"; \
-    python -c "import torch, sherpa_onnx, onnxruntime, faiss, transformers, pymorphy3; print('deps ok')"
+    python -c "import torch, sherpa_onnx, onnxruntime, faiss, transformers, pymorphy3, orjson, langmem; print('deps ok')"
 
 # Prepared qualification toolchain layer (issue #429): the same immutable
 # environment serves the bot runtime, Gate A/B preflight (ruff/mypy/pytest)

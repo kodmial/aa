@@ -345,7 +345,17 @@ jobs:
                 name, sep, version = dep.partition("==")
                 if sep:
                     pins[name.strip().lower().replace("_", "-")] = version.strip()
-            for dist, mod in (("torch", "torch"), ("sherpa-onnx", "sherpa_onnx"), ("onnxruntime", "onnxruntime"), ("faiss-cpu", "faiss")):
+            for dist, mod in (
+                ("torch", "torch"),
+                ("sherpa-onnx", "sherpa_onnx"),
+                ("onnxruntime", "onnxruntime"),
+                ("faiss-cpu", "faiss"),
+                # Issue #566: langmem 0.0.30 imports orjson at import time
+                # without declaring it, so an image built before the pin
+                # must take the full-install cold-miss path below.
+                ("langmem", "langmem"),
+                ("orjson", "orjson"),
+            ):
                 want = pins[dist]
                 got = importlib.metadata.version(dist)
                 assert got == want, f"{dist} {got} != pinned {want}"

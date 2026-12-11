@@ -49,14 +49,6 @@
       "status": "active"
     },
     {
-      "check_id": "a-shell-pytest",
-      "executable_check": "scripts/run_gate_a_shell.py: a-shell-pytest (python3 -m pytest -q)",
-      "input": "full unit suite",
-      "owner": "gate-a-shell",
-      "proof_artifact": "gate-A-evidence.json:subchecks[a-shell-pytest]",
-      "status": "active"
-    },
-    {
       "check_id": "a-shell-ruff-check",
       "executable_check": "scripts/run_gate_a_shell.py: a-shell-ruff-check (python3 -m ruff check .)",
       "input": "repository tree",
@@ -70,6 +62,14 @@
       "input": "repository tree",
       "owner": "gate-a-shell",
       "proof_artifact": "gate-A-evidence.json:subchecks[a-shell-ruff-format]",
+      "status": "active"
+    },
+    {
+      "check_id": "a-shell-pytest",
+      "executable_check": "scripts/run_gate_a_shell.py: a-shell-pytest (python3 -m pytest -q)",
+      "input": "full unit suite",
+      "owner": "gate-a-shell",
+      "proof_artifact": "gate-A-evidence.json:subchecks[a-shell-pytest]",
       "status": "active"
     },
     {

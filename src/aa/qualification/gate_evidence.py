@@ -111,13 +111,6 @@ GATE_A_COVERAGE: tuple[dict[str, str], ...] = (
         "proof_artifact": "gate-A-evidence.json:subchecks[a-shell-aa-check]",
     },
     {
-        "check_id": "a-shell-pytest",
-        "owner": "gate-a-shell",
-        "input": "full unit suite",
-        "executable_check": "scripts/run_gate_a_shell.py: a-shell-pytest (python3 -m pytest -q)",
-        "proof_artifact": "gate-A-evidence.json:subchecks[a-shell-pytest]",
-    },
-    {
         "check_id": "a-shell-ruff-check",
         "owner": "gate-a-shell",
         "input": "repository tree",
@@ -134,6 +127,13 @@ GATE_A_COVERAGE: tuple[dict[str, str], ...] = (
             "scripts/run_gate_a_shell.py: a-shell-ruff-format (python3 -m ruff format --check .)"
         ),
         "proof_artifact": "gate-A-evidence.json:subchecks[a-shell-ruff-format]",
+    },
+    {
+        "check_id": "a-shell-pytest",
+        "owner": "gate-a-shell",
+        "input": "full unit suite",
+        "executable_check": "scripts/run_gate_a_shell.py: a-shell-pytest (python3 -m pytest -q)",
+        "proof_artifact": "gate-A-evidence.json:subchecks[a-shell-pytest]",
     },
     {
         "check_id": "a-shell-mypy",

@@ -12,9 +12,9 @@ from aa.qualification.gate_a_shell import CANONICAL_SHELL_CHECKS
 
 expected = [
     "python3 -m aa --check",
-    "python3 -m pytest -q",
     "python3 -m ruff check .",
     "python3 -m ruff format --check .",
+    "python3 -m pytest -q",
     "python3 -m mypy src tests",
 ]
 observed = ["python3 " + " ".join(check.command[1:]) for check in CANONICAL_SHELL_CHECKS]

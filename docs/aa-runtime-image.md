@@ -90,7 +90,13 @@ binary availability check (`verify_runtime_image.py --tools-only`: pinned
 `pytest`/`ruff`/`mypy` console scripts, the spaCy RU model and the exact
 `docker/opencode.version` OpenCode pin — a green `--pins-only` alone never
 validated the selected container; issue #441), then
-`pip install -e . --no-deps` (exact checked-out source only). The reusable
+`pip install -e . --no-deps` (exact checked-out source only). Because a
+rebuilt image is promoted by a separate reviewed PR, both qualification jobs
+also install the declared import-time `orjson` pin
+(`pip install --no-deps "orjson==3.13.0"`) while the promoted image predates
+it; that bootstrap is a no-op once the image carrying the pin is active. The
+bot cold-miss gate additionally checks `langmem`/`orjson`, falling back to the
+full install when the image is stale. The reusable
 `.github/actions/aa-opencode-toolchain` action
 remains for the legacy hosted-runner workflows only; `aa-runtime.yml` and
 `aa-self-proving-qualification.yml` consume the pin from the image.

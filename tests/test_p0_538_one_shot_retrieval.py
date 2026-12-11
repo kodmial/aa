@@ -538,9 +538,7 @@ async def test_one_shot_funnel_keeps_all_cited_full_qualifiers(monkeypatch: Any)
     assert set(p.exact_text for p in pack.passages) == {item.text for item in records[:3]}
     assert pack.total_tokens == sum(estimate_text_tokens(p.exact_text) for p in pack.passages)
     assert {
-        anchor["passage_id"]
-        for need in meta["coverage_per_need"]
-        for anchor in need["anchors"]
+        anchor["passage_id"] for need in meta["coverage_per_need"] for anchor in need["anchors"]
     } == {p.passage_id for p in pack.passages}
 
 
