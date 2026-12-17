@@ -6,6 +6,10 @@ on:
       - AA self-proving qualification
     types:
       - completed
+  schedule:
+    # A completion event is only a wake-up, not durable recovery state.
+    # Independently reconcile missed events against the live run + checkpoint.
+    - cron: '7,37 * * * *'
 
 permissions:
   actions: write
@@ -15,188 +19,188 @@ permissions:
 jobs:
   recover:
     # A GitHub startup_failure has no Gate evidence and is not a product FAIL.
-    if: ${{ contains(fromJSON('["failure","startup_failure","timed_out"]'), github.event.workflow_run.conclusion) }}
+    if: ${{ github.event_name == 'schedule' || contains(fromJSON('["failure","startup_failure","timed_out"]'), github.event.workflow_run.conclusion) }}
     runs-on: ubuntu-latest
     concurrency:
-      group: aa-self-proving-recovery-${{ github.event.workflow_run.head_sha }}
+      group: aa-self-proving-recovery
       cancel-in-progress: false
     timeout-minutes: 10
     steps:
       - name: Recover self-proving control-plane failure
         uses: actions/github-script@v7
-        env:
-          FAILED_RUN_ID: ${{ github.event.workflow_run.id }}
-          FAILED_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-          FAILED_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         with:
           github-token: ${{ github.token }}
           script: |
             const owner = context.repo.owner;
             const repo = context.repo.repo;
-            const runId = Number(process.env.FAILED_RUN_ID);
-            const attempt = Number(process.env.FAILED_RUN_ATTEMPT || '1');
-            const failedSha = String(process.env.FAILED_HEAD_SHA || '');
-            const conclusion = String(context.payload.workflow_run?.conclusion || '');
+            const workflowId = 'aa-self-proving-qualification.yml';
+            const terminalFailures = new Set(['failure', 'startup_failure', 'timed_out']);
             const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-            async function retryRerun() {
-              for (let trial = 1; trial <= 3; trial++) {
-                try {
-                  await github.rest.actions.reRunWorkflowFailedJobs({owner, repo, run_id: runId});
-                  return true;
-                } catch (error) {
-                  if (![429,500,502,503,504].includes(Number(error.status || 0))) throw error;
-                  // A 500 response may occur AFTER GitHub accepted the rerun.
-                  const response = await github.rest.actions.getWorkflowRun({owner, repo, run_id: runId});
-                  if (Number(response.data.run_attempt || 0) > attempt ||
-                      ['queued', 'in_progress', 'waiting'].includes(response.data.status)) {
-                    core.info('Rerun already accepted despite ambiguous HTTP error; do not submit twice.');
-                    return true;
-                  }
-                  if (trial === 3) {
-                    core.warning('GitHub rerun API still unavailable after 3 bounded attempts; no blind duplicate.');
-                    return false;
-                  }
-                  await delay(3000 * trial);
-                }
-              }
-              return false;
-            }
-            if (!Number.isInteger(runId) || runId <= 0) {
-              core.setFailed('Invalid failed run id for self-proving recovery.');
+            const eventRun = context.payload.workflow_run;
+            const readMain = async () => {
+              const {data} = await github.rest.repos.getBranch({owner, repo, branch: 'main'});
+              const sha = String(data.commit?.sha || '');
+              if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error('Invalid current main SHA.');
+              return sha;
+            };
+            const currentMain = await readMain();
+            const listCurrentRuns = async () => {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                owner, repo, workflow_id: workflowId, head_sha: currentMain, per_page: 100,
+              });
+              return runs.filter(r => r.head_sha === currentMain)
+                .sort((a, b) => Number(b.id) - Number(a.id));
+            };
+            const active = run => run.status !== 'completed';
+            const runs = await listCurrentRuns();
+            if (runs.some(active)) {
+              core.info('An exact-main qualification is active; recovery is a no-op.');
               return;
             }
-
+            // A full campaign is proven by its actual A/B job, not the display title
+            // or the triggering event. In focus mode that job is explicitly skipped.
+            // Always select the newest actual full campaign; do not resurrect an
+            // older full failure after a completed newer full run.
+            let target;
+            let targetIsFull = false;
+            for (const candidate of runs) {
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                owner, repo, run_id: candidate.id, filter: 'all', per_page: 100,
+              });
+              if (jobs.some(j => j.name === 'qualify' && j.conclusion !== 'skipped')) {
+                target = candidate;
+                targetIsFull = true;
+                break;
+              }
+              // A startup_failure run has no jobs, so it cannot be identified by
+              // its qualify job. Select it from durable state on periodic wakes.
+              if (candidate.conclusion === 'startup_failure' && jobs.length === 0) {
+                target = candidate;
+                break;
+              }
+            }
+            // A missed completion event for a full campaign is now recoverable from
+            // durable state. An event for a focus-only run retains the old recovery
+            // route only when there is no authoritative full generation.
+            if (!target && eventRun?.head_sha === currentMain) {
+              target = runs.find(r => r.id === eventRun.id);
+            }
+            async function wakeMandatoryLifecycle() {
+              // Do not mint a diagnostic run or lose qualification_mode=full when
+              // a stale head is retired. The existing mandatory lifecycle is the
+              // single claimant for a new exact-main full campaign.
+              await github.rest.actions.createWorkflowDispatch({
+                owner, repo, workflow_id: 'aa-mandatory-qualification-lifecycle.yml',
+                ref: 'main', inputs: {required_sha: currentMain},
+              });
+            }
+            if (!target) {
+              if (eventRun && eventRun.head_sha !== currentMain) {
+                await wakeMandatoryLifecycle();
+              }
+              core.info('No authoritative terminal exact-main run requiring recovery.');
+              return;
+            }
+            if (!terminalFailures.has(target.conclusion)) {
+              core.info('Newest authoritative run has no recoverable terminal failure.');
+              return;
+            }
+            const runId = Number(target.id);
+            const attempt = Number(target.run_attempt);
+            const conclusion = target.conclusion;
+            if (!Number.isSafeInteger(runId) || runId <= 0 ||
+                !Number.isSafeInteger(attempt) || attempt < 1) {
+              core.setFailed('Invalid exact-run attempt identity.');
+              return;
+            }
             const restartName = `aa-self-proving-restart-${attempt}`;
             const staleName = `aa-self-proving-stale-${attempt}`;
             const transientName = `aa-self-proving-transient-${attempt}`;
-            let restartFound = false;
-            let staleFound = false;
-            let transientFound = false;
-            let externalFound = false;
-            let evidenceFound = false;
+            let artifacts = [];
             for (let check = 1; check <= 5; check++) {
-              const artifacts = await github.paginate(
-                github.rest.actions.listWorkflowRunArtifacts,
-                { owner, repo, run_id: runId, per_page: 100 }
-              );
-              restartFound = artifacts.some(a => a.name === restartName && !a.expired);
-              staleFound = artifacts.some(a => a.name === staleName && !a.expired);
-              transientFound = artifacts.some(a => a.name === transientName && !a.expired);
-              externalFound = artifacts.some(a => a.name === `aa-self-proving-external-${attempt}` && !a.expired);
-              evidenceFound = artifacts.some(a => a.name.startsWith('aa-self-proving-evidence-') && !a.expired);
-              if (restartFound || staleFound || transientFound || externalFound || evidenceFound) break;
-              if (check < 5) await new Promise(resolve => setTimeout(resolve, 5000));
-            }
-
-            const { data: main } = await github.rest.repos.getBranch({
-              owner, repo, branch: 'main',
-            });
-            const currentMain = String((main.commit && main.commit.sha) || '');
-            if (!currentMain) {
-              core.setFailed('Cannot resolve current main SHA for self-proving recovery.');
-              return;
-            }
-
-            if (externalFound) {
-              core.warning('Gate D lacks an authorized isolated test bot; unchanged credentials cannot be repaired by reruns.');
-              return;
-            }
-
-            if (staleFound) {
-              core.info(
-                `Stale qualification target detected; qualifying current main ${currentMain.slice(0, 12)}.`
-              );
-              await github.rest.actions.createWorkflowDispatch({
-                owner,
-                repo,
-                workflow_id: 'aa-self-proving-qualification.yml',
-                ref: 'main',
-                inputs: { required_sha: currentMain },
+              artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                owner, repo, run_id: runId, per_page: 100,
               });
+              if (artifacts.some(a => !a.expired && (
+                [restartName, staleName, transientName,
+                  `aa-self-proving-external-${attempt}`].includes(a.name) ||
+                a.name.startsWith('aa-self-proving-evidence-')
+              ))) break;
+              if (check < 5) await delay(5000);
+            }
+            const has = name => artifacts.some(a => a.name === name && !a.expired);
+            const evidenceFound = artifacts.some(a =>
+              a.name.startsWith('aa-self-proving-evidence-') && !a.expired);
+            const externalFound = has(`aa-self-proving-external-${attempt}`);
+            if (externalFound) {
+              core.warning('External blocker: no automatic recovery.');
               return;
             }
-
-            if (transientFound) {
-              const delaySeconds = Math.min(15, 5 * Math.max(attempt, 1));
-              core.info(
-                `External/transient qualification blocker: waiting ${delaySeconds}s before ownerless retry.`
-              );
-              await new Promise(resolve => setTimeout(resolve, delaySeconds * 1000));
-              if (failedSha && currentMain !== failedSha) {
-                await github.rest.actions.createWorkflowDispatch({
-                  owner, repo,
-                  workflow_id: 'aa-self-proving-qualification.yml',
-                  ref: 'main',
-                  inputs: { required_sha: currentMain },
-                });
-                return;
-              }
-              // Never spin through 10 runs for an unchanged environmental
-              // fault, and never start a fresh unbounded retry generation.
-              if (attempt >= 3) {
-                core.warning('Transient run retry budget exhausted; manual prerequisites or a new main revision are needed.');
-                return;
-              }
-              if (!await retryRerun()) {
-                core.warning('GitHub 5xx prevented a bounded rerun. No duplicate workflow was launched.');
+            if (has(staleName)) {
+              core.info('Stale target: delegate to mandatory lifecycle, not a new focus run.');
+              if (await readMain() === currentMain &&
+                  !(await listCurrentRuns()).some(active)) {
+                await wakeMandatoryLifecycle();
               }
               return;
             }
-
-            if (!restartFound) {
-              if (conclusion === 'startup_failure' && !evidenceFound && failedSha === currentMain) {
-                // A runner did not start; do not misclassify it as Gate A
-                // failure. Recover once per exact SHA with a durable marker.
+            const provider429 = has(restartName);
+            const transient = has(transientName);
+            // Full 429 recovery needs the durable A/B evidence and checkpoint. The
+            // qualification runner validates their actual SHA/config/contents on
+            // restore. Missing artifacts are never a PASS or a reason to reset caps.
+            if (provider429 && targetIsFull &&
+                (!has('aa-self-proving-checkpoints') || !has('aa-preflight-evidence'))) {
+              core.warning('Full 429 recovery lacks its A/B evidence or checkpoint; refusing to restart blindly.');
+              return;
+            }
+            if (!provider429 && !transient) {
+              if (conclusion === 'startup_failure' && !evidenceFound) {
                 const marker = `<!-- aa-startup-failure-recovery sha=${currentMain} -->`;
                 const comments = await github.paginate(github.rest.issues.listComments, {
                   owner, repo, issue_number: 7, per_page: 100,
                 });
-                if (comments.some(x => String(x.body || '').includes(marker))) {
-                  core.warning('Exact-SHA runner startup recovery already used; refusing another.');
-                  return;
+                if (!comments.some(x => String(x.body || '').includes(marker)) &&
+                    await readMain() === currentMain && !(await listCurrentRuns()).some(active)) {
+                  await wakeMandatoryLifecycle();
+                  await github.rest.issues.createComment({
+                    owner, repo, issue_number: 7,
+                    body: marker + '\nOne bounded startup-failure lifecycle wake for exact main.',
+                  });
                 }
-                await github.rest.actions.createWorkflowDispatch({
-                  owner, repo,
-                  workflow_id: 'aa-self-proving-qualification.yml',
-                  ref: 'main',
-                  inputs: { required_sha: currentMain },
-                });
-                await github.rest.issues.createComment({
-                  owner, repo, issue_number: 7,
-                  body: marker + '\nOne bounded fresh-run recovery for a GitHub startup failure with no gate artifacts.',
-                });
-                core.notice('Dispatched one fresh exact-main run for GitHub startup_failure.');
+              }
+              core.info('No current-attempt provider/transient marker; no rerun.');
+              return;
+            }
+            if (attempt >= 3) {
+              core.warning('Exact-run retry budget exhausted; do not mint a fresh generation.');
+              return;
+            }
+            // Both event and periodic wake-ups share this lock and the actual
+            // attempt number. Re-read after backoff and before every API write.
+            const delaySeconds = Math.min(15, 5 * attempt);
+            core.info(`${provider429 ? 'Provider 429' : 'External/transient qualification blocker'}: waiting ${delaySeconds}s before bounded recovery.`);
+            await delay(delaySeconds * 1000);
+            for (let trial = 1; trial <= 3; trial++) {
+              const {data: live} = await github.rest.actions.getWorkflowRun({owner, repo, run_id: runId});
+              if (await readMain() !== currentMain || live.head_sha !== currentMain ||
+                  Number(live.run_attempt) !== attempt || live.status !== 'completed' ||
+                  !terminalFailures.has(live.conclusion) || (await listCurrentRuns()).some(active)) {
+                core.info('Recovery lease changed or a run is active; no duplicate rerun.');
                 return;
               }
-              core.info(
-                `No recoverable provider/infra marker for run ${runId}; completed product or external blockers stay BLOCKED.`
-              );
-              return;
-            }
-
-            if (failedSha && currentMain !== failedSha) {
-              core.info(
-                `Discarding stale 429 evidence for ${failedSha.slice(0, 12)}; qualifying current main ${currentMain.slice(0, 12)}.`
-              );
-              await github.rest.actions.createWorkflowDispatch({
-                owner,
-                repo,
-                workflow_id: 'aa-self-proving-qualification.yml',
-                ref: 'main',
-                inputs: { required_sha: currentMain },
-              });
-              return;
-            }
-
-            const delaySeconds = Math.min(15, 5 * Math.max(attempt, 1));
-            core.info(`Provider 429 backoff: waiting ${delaySeconds}s before fresh-VM recovery.`);
-            await new Promise(resolve => setTimeout(resolve, delaySeconds * 1000));
-
-            if (attempt >= 3) {
-              core.warning('Provider 429 retry budget exhausted for this exact SHA; no fresh infinite run series.');
-              return;
-            }
-            core.info(`Provider 429: bounded attempt ${attempt + 1} for run ${runId}.`);
-            if (!await retryRerun()) {
-              core.warning('Provider 429 recovery could not contact GitHub Actions; no blind duplicate.');
+              try {
+                await github.rest.actions.reRunWorkflowFailedJobs({owner, repo, run_id: runId});
+                core.notice(`Recovered exact run ${runId} attempt ${attempt + 1} from its checkpoint.`);
+                return;
+              } catch (error) {
+                if (![429, 500, 502, 503, 504].includes(Number(error.status || 0))) throw error;
+                // A response may be ambiguous AFTER GitHub accepted the request.
+                // The next iteration re-reads the lease before another write.
+                if (trial === 3) {
+                  core.warning('GitHub rerun API unavailable after bounded retry; next wake will reconcile.');
+                  return;
+                }
+                await delay(3000 * trial);
+              }
             }
