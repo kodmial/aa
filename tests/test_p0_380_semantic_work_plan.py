@@ -556,6 +556,7 @@ async def test_batched_missing_extra_and_invalid_verdicts_fail_closed() -> None:
     # text path; the scripted text reply stays non-compliant, so every
     # ambiguous batch fails closed with exactly one structured call.
     garbage_text = "definitely not json{{{"
+    payload: list[dict[str, Any]]
     for payload in (
         [good],
         [good, good, good],

@@ -906,11 +906,7 @@ def select_passages_under_budget(
     if priority_child_ids:
         priority = {cid: rank for rank, cid in enumerate(priority_child_ids)}
         atoms = {cid: _atom(cid) for cid in priority_child_ids}
-        atom_costs = {
-            cid: _cost(atom)
-            for cid, atom in atoms.items()
-            if atom is not None
-        }
+        atom_costs = {cid: _cost(atom) for cid, atom in atoms.items() if atom is not None}
         remaining_priority = {cid for cid in priority_child_ids if cid in atom_costs}
         remaining_reserve = sum(atom_costs[cid] for cid in remaining_priority)
         reserve_all = remaining_reserve <= budget_tokens
