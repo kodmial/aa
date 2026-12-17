@@ -762,6 +762,56 @@ async def test_negation_or_exception_contradicting_conclusion_is_not_covered(
     assert metadata["coverage_status"] != "ready"
 
 
+async def test_one_shot_near_cap_charges_serialized_passages(monkeypatch: Any) -> None:
+    """A source-size-fitting pack can overflow after XML rendering and provenance."""
+    from aa.corpus.budget import estimate_text_tokens
+
+    cap = 16_000
+    records = [
+        _record(
+            f"section-{i}:child",
+            section=f"section-{i}",
+            text=("NEEDED_SUPPORT " if i == 0 else f"BACKGROUND {i} ")
+            + ("Синтетический текст <условие & пояснение>. " * 24),
+        )
+        for i in range(48)
+    ]
+    index = _index(records)
+    _install_pool(
+        monkeypatch,
+        {record.chunk_id: _fused(record.chunk_id, 100.0 - i) for i, record in enumerate(records)},
+    )
+
+    class _BudgetCheckedModel(_ScriptedModel):
+        async def ainvoke_structured(
+            self, prompt: str, *, system: str, schema: dict[str, object], retry_count: int = 1
+        ) -> dict[str, object]:
+            if "single retrieval coverage decision" in system:
+                assert estimate_text_tokens(system) + estimate_text_tokens(prompt) <= cap
+            return await super().ainvoke_structured(
+                prompt, system=system, schema=schema, retry_count=retry_count
+            )
+
+    model = _BudgetCheckedModel(one_shot=_need_markers({"need-1": "NEEDED_SUPPORT"}))
+    monkeypatch.setenv("AA_RETRIEVAL_ONE_SHOT_FASTPATH", "true")
+    pack = await _run_retrieval(
+        monkeypatch,
+        index=index,
+        model=model,
+        needs=[InformationNeed(need_id="need-1", text="NEEDED_SUPPORT")],
+        budget_tokens=cap,
+    )
+    metadata = dict(pack.retrieval_metadata or {})
+    assert metadata["retrieval_mode"] == "one_shot"
+    assert metadata["coverage_status"] == "ready"
+    assert metadata["LLM_call_count"] == 1
+    assert len(model.one_shot_prompts) == 1
+    assert not model.selection_prompts
+    assert not model.coverage_prompts
+    assert len(_passage_texts(model.one_shot_prompts[0])) > 1
+    assert any(p.exact_text == records[0].text for p in pack.passages)
+
+
 async def test_oversized_first_pack_skips_one_shot_without_llm(monkeypatch: Any) -> None:
     """An oversized prompt skips the fast path before any model call."""
     index, fused, _records = _single_marker_fixture()
