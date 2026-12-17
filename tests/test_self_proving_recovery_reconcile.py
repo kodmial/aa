@@ -187,9 +187,7 @@ def test_missing_checkpoint_wrong_attempt_and_product_failure_do_not_restart() -
     )
     assert writes == []
     assert _exercise([_run(100, attempt=2)], [100], {100: _full_markers(1)}) == []
-    writes = _exercise(
-        [_run(100)], [100], {100: _artifacts("aa-self-proving-evidence-1")}
-    )
+    writes = _exercise([_run(100)], [100], {100: _artifacts("aa-self-proving-evidence-1")})
     assert writes == []
 
 
