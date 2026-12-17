@@ -72,6 +72,12 @@ jobs:
                 targetIsFull = true;
                 break;
               }
+              // A startup_failure run has no jobs, so it cannot be identified by
+              // its qualify job. Select it from durable state on periodic wakes.
+              if (candidate.conclusion === 'startup_failure' && jobs.length === 0) {
+                target = candidate;
+                break;
+              }
             }
             // A missed completion event for a full campaign is now recoverable from
             // durable state. An event for a focus-only run retains the old recovery
@@ -132,7 +138,7 @@ jobs:
             }
             if (has(staleName)) {
               core.info('Stale target: delegate to mandatory lifecycle, not a new focus run.');
-              if (eventRun?.id === runId && await readMain() === currentMain &&
+              if (await readMain() === currentMain &&
                   !(await listCurrentRuns()).some(active)) {
                 await wakeMandatoryLifecycle();
               }
@@ -149,7 +155,7 @@ jobs:
               return;
             }
             if (!provider429 && !transient) {
-              if (conclusion === 'startup_failure' && !evidenceFound && eventRun?.id === runId) {
+              if (conclusion === 'startup_failure' && !evidenceFound) {
                 const marker = `<!-- aa-startup-failure-recovery sha=${currentMain} -->`;
                 const comments = await github.paginate(github.rest.issues.listComments, {
                   owner, repo, issue_number: 7, per_page: 100,
