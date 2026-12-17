@@ -173,6 +173,7 @@ jobs:
             // Both event and periodic wake-ups share this lock and the actual
             // attempt number. Re-read after backoff and before every API write.
             const delaySeconds = Math.min(15, 5 * attempt);
+            core.info(`${provider429 ? 'Provider 429' : 'External/transient qualification blocker'}: waiting ${delaySeconds}s before bounded recovery.`);
             await delay(delaySeconds * 1000);
             for (let trial = 1; trial <= 3; trial++) {
               const {data: live} = await github.rest.actions.getWorkflowRun({owner, repo, run_id: runId});
