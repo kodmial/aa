@@ -192,6 +192,31 @@ def loop_fingerprint(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def coverage_passage_line(item: Any, *, one_shot: bool = False) -> str:
+    """Render one source-exact passage with the same XML used for coverage."""
+    from aa.conversation.prompt_safety import escape_xml_text, quote_xml_attr
+
+    try:
+        pid = str(getattr(item, "passage_id", "") or "")
+        source = str(getattr(item, "source_id", "") or "")
+        section = str(getattr(item, "section_id", "") or "")
+        start = int(getattr(item, "char_start", 0) or 0)
+        end = int(getattr(item, "char_end", 0) or 0)
+        text = str(getattr(item, "exact_text", "") or "")
+    except Exception:
+        return ""
+    if not pid or not text:
+        return ""
+    # Do not truncate any atomic passage in the one-shot coverage decision.
+    rendered_text = text if one_shot else text[:4000]
+    return (
+        f"<passage id={quote_xml_attr(pid)} "
+        f"source={quote_xml_attr(source)} section={quote_xml_attr(section)} "
+        f"range={quote_xml_attr(f'{start}-{end}')}>"
+        f"{escape_xml_text(rendered_text)}</passage>"
+    )
+
+
 def coverage_prompt(
     *,
     passages: list[Any],
@@ -278,29 +303,9 @@ def coverage_prompt(
         ]
     lines.append("<passages>")
     for item in list(passages or []):
-        try:
-            pid = str(getattr(item, "passage_id", "") or "")
-            source = str(getattr(item, "source_id", "") or "")
-            section = str(getattr(item, "section_id", "") or "")
-            start = int(getattr(item, "char_start", 0) or 0)
-            end = int(getattr(item, "char_end", 0) or 0)
-            text = str(getattr(item, "exact_text", "") or "")
-        except Exception:
-            continue
-        if not pid or not text:
-            continue
-        # The legacy prompt keeps its bounded 4000-character rendering.
-        # The one-shot fast path already budgeted whole atomic passages
-        # before this call, so it must show the full canonical text: a
-        # silent here-truncation could hide the decisive qualifier while
-        # still looking like a complete prompt.
-        rendered_text = text if one_shot else text[:4000]
-        lines.append(
-            f"<passage id={quote_xml_attr(pid)} "
-            f"source={quote_xml_attr(source)} section={quote_xml_attr(section)} "
-            f"range={quote_xml_attr(f'{start}-{end}')}>"
-            f"{escape_xml_text(rendered_text)}</passage>"
-        )
+        line = coverage_passage_line(item, one_shot=one_shot)
+        if line:
+            lines.append(line)
     if not passages:
         lines.append("(no passages read)")
     lines.append("</passages>")

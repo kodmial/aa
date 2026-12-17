@@ -46,6 +46,7 @@ import hashlib
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 from xml.sax.saxutils import escape as _xml_escape_text
@@ -851,6 +852,7 @@ def select_passages_under_budget(
     budget_tokens: int = RETRIEVED_PASSAGES_BUDGET_TOKENS,
     index: HybridIndex | None = None,
     priority_child_ids: tuple[str, ...] = (),
+    passage_token_cost: Callable[[EvidencePassageData], int] | None = None,
 ) -> tuple[list[EvidencePassageData], int]:
     """Select coherent passages atomically under the source-token budget.
 
@@ -861,10 +863,17 @@ def select_passages_under_budget(
     without truncating canonical text.
 
     Direct callers that do not provide ``priority_child_ids`` keep the
-    legacy fallback semantics.
+    legacy fallback semantics. An explicit cost function charges the
+    caller's rendered passage representation (including metadata); the
+    returned total uses that same cost. Default callers count source text.
     """
     if budget_tokens <= 0:
         raise EvidenceError("budget_tokens must be > 0")
+
+    def _cost(passage: EvidencePassageData) -> int:
+        if passage_token_cost is not None:
+            return passage_token_cost(passage)
+        return estimate_text_tokens(passage.exact_text)
 
     def _atom(cid: str) -> EvidencePassageData | None:
         if index is None:
@@ -897,11 +906,7 @@ def select_passages_under_budget(
     if priority_child_ids:
         priority = {cid: rank for rank, cid in enumerate(priority_child_ids)}
         atoms = {cid: _atom(cid) for cid in priority_child_ids}
-        atom_costs = {
-            cid: estimate_text_tokens(atom.exact_text)
-            for cid, atom in atoms.items()
-            if atom is not None
-        }
+        atom_costs = {cid: _cost(atom) for cid, atom in atoms.items() if atom is not None}
         remaining_priority = {cid for cid in priority_child_ids if cid in atom_costs}
         remaining_reserve = sum(atom_costs[cid] for cid in remaining_priority)
         reserve_all = remaining_reserve <= budget_tokens
@@ -913,7 +918,7 @@ def select_passages_under_budget(
             )
             covered_by_passage = set(passage_priority)
             reserve_after = remaining_reserve - sum(atom_costs[cid] for cid in covered_by_passage)
-            need = estimate_text_tokens(passage.exact_text)
+            need = _cost(passage)
 
             if total + need <= budget_tokens and (
                 not reserve_all or total + need + reserve_after <= budget_tokens
@@ -944,7 +949,7 @@ def select_passages_under_budget(
         return selected, total
 
     for passage in passages:
-        need = estimate_text_tokens(passage.exact_text)
+        need = _cost(passage)
         if total + need <= budget_tokens:
             selected.append(passage)
             covered.update(passage.child_chunk_ids)
@@ -964,7 +969,7 @@ def select_passages_under_budget(
                     atom = _atom(cid)
                     if atom is None:
                         continue
-                    need = estimate_text_tokens(atom.exact_text)
+                    need = _cost(atom)
                     if need <= 0 or total + need > budget_tokens:
                         continue
                     fallbacks.append(atom)

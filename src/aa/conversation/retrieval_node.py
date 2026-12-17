@@ -1034,6 +1034,7 @@ async def _try_one_shot_fast_path(
     from aa.conversation.coverage_loop import (
         CoverageDecisionError,
         aassess_coverage,
+        coverage_passage_line,
         coverage_prompt,
     )
     from aa.conversation.semantic_selection import (
@@ -1118,11 +1119,17 @@ async def _try_one_shot_fast_path(
             outcome.fallback_reason = "prompt-oversize"
             return outcome
         try:
-            selected_pack, total = select_passages_under_budget(
+            selected_pack, _ = select_passages_under_budget(
                 list(trusted),
                 budget_tokens=pack_budget,
                 index=index,
                 priority_child_ids=tuple(p.chunk_id for p in previews),
+                # Include escaped XML, source/range metadata and its newline
+                # before choosing atomic passages. Per-line token ceilings
+                # plus the empty prompt are a conservative bound.
+                passage_token_cost=lambda passage: estimate_text_tokens(
+                    coverage_passage_line(passage, one_shot=True) + "\n"
+                ),
             )
         except Exception:
             outcome.fallback_reason = "pack-oversize"
@@ -1130,6 +1137,7 @@ async def _try_one_shot_fast_path(
         if not selected_pack:
             outcome.fallback_reason = "pack-oversize"
             return outcome
+        total = sum(estimate_text_tokens(p.exact_text) for p in selected_pack)
         try:
             system, user_text = coverage_prompt(
                 passages=selected_pack,
