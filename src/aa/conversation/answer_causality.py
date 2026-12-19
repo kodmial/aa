@@ -23,6 +23,12 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from aa.conversation.decision_events import (
+    ANSWER_REJECTION_EVENT,
+    CAUSE_MESSAGE,
+    decision_log_extra,
+)
+
 MAX_REASON_LEN = 64
 MAX_DETAIL_LEN = 64
 MAX_ID_LEN = 64
@@ -324,19 +330,31 @@ def attach_answer_failure_cause(
     if not isinstance(telemetry, dict):
         return
     record = cause.to_dict()
-    # The canary consumes only these closed categories immediately, even
-    # when the turn cannot reach delivery. Never log detail or identifiers.
-    logging.getLogger(__name__).info(
-        "answer failure cause reason=%s stage=%s",
-        cause.reason
-        if isinstance(cause.reason, str) and cause.reason in KNOWN_REASONS
-        else UNKNOWN,
-        cause.stage
-        if isinstance(cause.stage, str) and cause.stage in STAGES
-        else STAGE_FINALIZATION,
-    )
     existing = telemetry.get(TELEMETRY_CAUSE_KEY)
     if not (isinstance(existing, dict) and str(existing.get("reason", "") or "").strip()):
+        reason_log = (
+            cause.reason
+            if isinstance(cause.reason, str) and cause.reason in KNOWN_REASONS
+            else UNKNOWN
+        )
+        stage_log = (
+            cause.stage
+            if isinstance(cause.stage, str) and cause.stage in STAGES
+            else STAGE_FINALIZATION
+        )
+        # The canary consumes only these closed categories immediately, even
+        # when the turn cannot reach delivery. Never log detail or identifiers.
+        # Log only the cause preserved as the earliest one.
+        logging.getLogger(__name__).info(
+            CAUSE_MESSAGE,
+            reason_log,
+            stage_log,
+            extra=decision_log_extra(
+                ANSWER_REJECTION_EVENT,
+                reason=reason_log,
+                stage=stage_log,
+            ),
+        )
         telemetry[TELEMETRY_CAUSE_KEY] = record
         telemetry[TELEMETRY_CHAIN_KEY] = [record]
         return

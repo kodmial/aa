@@ -33,6 +33,14 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from aa.conversation.decision_events import (
+    COVERAGE_EVENT,
+    COVERAGE_MESSAGE,
+    ONE_SHOT_EVENT,
+    ONE_SHOT_MESSAGE,
+    RETRIEVAL_LOGGER,
+    decision_log_extra,
+)
 from aa.conversation.graph_state import TurnState
 from aa.conversation.prompt_builder import EvidencePassage
 from aa.conversation.semantic_work_plan import SemanticTurnDAG, ensure_turn_dag, notify_stage
@@ -63,7 +71,7 @@ from aa.retrieval.evidence import (
 )
 from aa.retrieval.index import HybridIndex, logical_chunk_id
 
-logger = logging.getLogger("aa.conversation.retrieval_node")
+logger = logging.getLogger(RETRIEVAL_LOGGER)
 
 # Legacy per-model-call slice (kodmial/aa#331, superseded by #335).
 # Kept for import compatibility only: semantic selector/coverage awaits
@@ -1596,14 +1604,22 @@ async def _aretrieve_with_semantic_selection_impl(
         # Publish the closed-category outcome immediately, even if a later
         # fallback or answer repair never completes the turn.
         logger.info(
-            "one-shot retrieval ready=%s fallback=%s calls=%d elapsed_ms=%.0f "
-            "passages=%d tokens=%d",
+            ONE_SHOT_MESSAGE,
             one_shot.ready,
             fallback_reason or "none",
             one_shot.model_calls,
             one_shot.duration_ms,
             len(one_shot.selected or []),
             one_shot.total,
+            extra=decision_log_extra(
+                ONE_SHOT_EVENT,
+                ready=one_shot.ready,
+                fallback=fallback_reason or "none",
+                calls=one_shot.model_calls,
+                elapsed_ms=one_shot.duration_ms,
+                passages=len(one_shot.selected or []),
+                tokens=one_shot.total,
+            ),
         )
         if one_shot.model_calls:
             model_calls += int(one_shot.model_calls)
@@ -2668,14 +2684,24 @@ async def _aretrieve_with_semantic_selection_impl(
     metadata.update(provider_histogram)
     metadata.update({f"selection_{k}": v for k, v in telemetry.items()})
     logger.info(
-        "v2 evidence queries=%d pool=%d winners=%d passages=%d tokens=%d coverage=%s",
+        COVERAGE_MESSAGE,
         len(cleaned),
         len(last_previews),
         len(read_child_order),
         len(selected),
         total,
         coverage_status,
-        extra=retrieval_path_log_fields(metadata),
+        extra={
+            **retrieval_path_log_fields(metadata),
+            **decision_log_extra(
+                COVERAGE_EVENT,
+                mode=retrieval_mode,
+                coverage=coverage_status,
+                calls=llm_call_count,
+                passages=len(selected),
+                tokens=total,
+            ),
+        },
     )
     return EvidencePack(
         passages=tuple(selected),

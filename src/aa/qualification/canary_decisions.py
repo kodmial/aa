@@ -16,15 +16,20 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TextIO
 
+from aa.conversation import decision_events
 from aa.conversation.answer_causality import KNOWN_REASONS, STAGES
 
-RETRIEVAL_LOGGER = "aa.conversation.retrieval_node"
-CAUSE_LOGGER = "aa.conversation.answer_causality"
-ONE_SHOT_MESSAGE = (
-    "one-shot retrieval ready=%s fallback=%s calls=%d elapsed_ms=%.0f passages=%d tokens=%d"
-)
-COVERAGE_MESSAGE = "v2 evidence queries=%d pool=%d winners=%d passages=%d tokens=%d coverage=%s"
-CAUSE_MESSAGE = "answer failure cause reason=%s stage=%s"
+RETRIEVAL_LOGGER = decision_events.RETRIEVAL_LOGGER
+CAUSE_LOGGER = decision_events.CAUSE_LOGGER
+# Human-readable templates remain available for compatibility; the parser
+# consumes the producer's structured event payload below, not these templates.
+ONE_SHOT_MESSAGE = decision_events.ONE_SHOT_MESSAGE
+COVERAGE_MESSAGE = decision_events.COVERAGE_MESSAGE
+CAUSE_MESSAGE = decision_events.CAUSE_MESSAGE
+DECISION_EVENT_ATTR = decision_events.DECISION_EVENT_ATTR
+ONE_SHOT_EVENT = decision_events.ONE_SHOT_EVENT
+COVERAGE_EVENT = decision_events.COVERAGE_EVENT
+ANSWER_REJECTION_EVENT = decision_events.ANSWER_REJECTION_EVENT
 FALLBACKS = frozenset(
     {
         "none",
@@ -59,40 +64,41 @@ def _number(value: object) -> int | float | None:
 
 
 def _decision(record: logging.LogRecord) -> dict[str, Any] | None:
-    """Parse only known templates. Never format a raw logging record."""
-    args = record.args
-    if not isinstance(args, tuple):
+    """Parse only structured decision payloads. Never format a raw record."""
+    payload = getattr(record, DECISION_EVENT_ATTR, None)
+    if not isinstance(payload, dict):
         return None
+    event = payload.get("event")
     if record.name == RETRIEVAL_LOGGER:
-        if record.msg == ONE_SHOT_MESSAGE and len(args) == 6:
-            ready, reason, calls, elapsed, passages, tokens = args
+        if event == ONE_SHOT_EVENT:
+            ready = payload.get("ready")
             if type(ready) is not bool:
                 return None
             return {
-                "event": "one-shot",
+                "event": ONE_SHOT_EVENT,
                 "ready": ready,
-                "fallback": _category(reason, FALLBACKS),
-                "calls": _number(calls),
-                "elapsed_ms": _number(elapsed),
-                "passages": _number(passages),
-                "tokens": _number(tokens),
+                "fallback": _category(payload.get("fallback"), FALLBACKS),
+                "calls": _number(payload.get("calls")),
+                "elapsed_ms": _number(payload.get("elapsed_ms")),
+                "passages": _number(payload.get("passages")),
+                "tokens": _number(payload.get("tokens")),
             }
-        if record.msg == COVERAGE_MESSAGE and len(args) == 6:
+        if event == COVERAGE_EVENT:
             return {
-                "event": "coverage",
-                "mode": _category(
-                    getattr(record, "retrieval_mode", None), frozenset({"legacy", "one_shot"})
+                "event": COVERAGE_EVENT,
+                "mode": _category(payload.get("mode"), frozenset({"legacy", "one_shot"})),
+                "coverage": _category(
+                    payload.get("coverage"), frozenset({"ready", "exhausted", "not_requested"})
                 ),
-                "coverage": _category(args[5], frozenset({"ready", "exhausted", "not_requested"})),
-                "calls": _number(getattr(record, "retrieval_llm_call_count", None)),
-                "passages": _number(args[3]),
-                "tokens": _number(args[4]),
+                "calls": _number(payload.get("calls")),
+                "passages": _number(payload.get("passages")),
+                "tokens": _number(payload.get("tokens")),
             }
-    if record.name == CAUSE_LOGGER and record.msg == CAUSE_MESSAGE and len(args) == 2:
+    if record.name == CAUSE_LOGGER and event == ANSWER_REJECTION_EVENT:
         return {
-            "event": "answer-rejection",
-            "reason": _category(args[0], KNOWN_REASONS),
-            "stage": _category(args[1], frozenset(STAGES)),
+            "event": ANSWER_REJECTION_EVENT,
+            "reason": _category(payload.get("reason"), KNOWN_REASONS),
+            "stage": _category(payload.get("stage"), frozenset(STAGES)),
         }
     return None
 
