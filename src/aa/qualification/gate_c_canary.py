@@ -48,6 +48,7 @@ from aa.conversation.answer_causality import UNKNOWN as UNKNOWN_FAILURE_CAUSE
 from aa.opencode.client import HttpOpenCodeClient
 from aa.opencode.observer import StallSnapshotObserver
 from aa.opencode.server_events import OpenCodeServerEventProbe
+from aa.qualification.canary_decisions import capture_canary_decisions
 
 SCHEMA_VERSION = "aa-gate-c-canary/1"
 
@@ -1730,6 +1731,7 @@ async def run_canary(
     out_dir.mkdir(parents=True, exist_ok=True)
     # Never let a previous run's READY artifact authorize this run's Gate C.
     (out_dir / "gate-c-canary-result.json").unlink(missing_ok=True)
+    (out_dir / "real-path" / "attempt-observer" / "semantic-decisions.jsonl").unlink(missing_ok=True)
     preflight_budget_s = max(1.0, float(preflight_budget_s))
     live_probe_budget_s = max(1.0, float(live_probe_budget_s))
     deadline = started + preflight_budget_s
@@ -1780,20 +1782,21 @@ async def run_canary(
             1.0, live_budget - min(DEFAULT_REAL_PATH_CLEANUP_RESERVE_S, live_budget / 4.0)
         )
         try:
-            if real_path_runner is None:
-                real_path = await asyncio.wait_for(
-                    run_real_path_scenarios(
-                        out_dir / "real-path",
-                        budget_s=scenario_budget,
-                        scenario_limit=scenario_limit,
-                    ),
-                    timeout=live_budget,
-                )
-            else:
-                real_path = await asyncio.wait_for(
-                    real_path_runner(out_dir / "real-path", scenario_budget),
-                    timeout=live_budget,
-                )
+            with capture_canary_decisions(out_dir / "real-path"):
+                if real_path_runner is None:
+                    real_path = await asyncio.wait_for(
+                        run_real_path_scenarios(
+                            out_dir / "real-path",
+                            budget_s=scenario_budget,
+                            scenario_limit=scenario_limit,
+                        ),
+                        timeout=live_budget,
+                    )
+                else:
+                    real_path = await asyncio.wait_for(
+                        real_path_runner(out_dir / "real-path", scenario_budget),
+                        timeout=live_budget,
+                    )
         except (TimeoutError, asyncio.CancelledError):
             real_path = RealPathEvidence(
                 budget_expired=True,
