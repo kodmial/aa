@@ -19,6 +19,7 @@ error-kind code, or an opaque correlation id.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -323,6 +324,17 @@ def attach_answer_failure_cause(
     if not isinstance(telemetry, dict):
         return
     record = cause.to_dict()
+    # The canary consumes only these closed categories immediately, even
+    # when the turn cannot reach delivery. Never log detail or identifiers.
+    logging.getLogger(__name__).info(
+        "answer failure cause reason=%s stage=%s",
+        cause.reason
+        if isinstance(cause.reason, str) and cause.reason in KNOWN_REASONS
+        else UNKNOWN,
+        cause.stage
+        if isinstance(cause.stage, str) and cause.stage in STAGES
+        else STAGE_FINALIZATION,
+    )
     existing = telemetry.get(TELEMETRY_CAUSE_KEY)
     if not (isinstance(existing, dict) and str(existing.get("reason", "") or "").strip()):
         telemetry[TELEMETRY_CAUSE_KEY] = record
