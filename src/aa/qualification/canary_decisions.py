@@ -21,8 +21,7 @@ from aa.conversation.answer_causality import KNOWN_REASONS, STAGES
 RETRIEVAL_LOGGER = "aa.conversation.retrieval_node"
 CAUSE_LOGGER = "aa.conversation.answer_causality"
 ONE_SHOT_MESSAGE = (
-    "one-shot retrieval ready=%s fallback=%s calls=%d elapsed_ms=%.0f "
-    "passages=%d tokens=%d"
+    "one-shot retrieval ready=%s fallback=%s calls=%d elapsed_ms=%.0f passages=%d tokens=%d"
 )
 COVERAGE_MESSAGE = "v2 evidence queries=%d pool=%d winners=%d passages=%d tokens=%d coverage=%s"
 CAUSE_MESSAGE = "answer failure cause reason=%s stage=%s"

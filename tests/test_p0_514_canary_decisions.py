@@ -24,8 +24,7 @@ class CanaryDecisionTests(unittest.TestCase):
         retrieval = logging.getLogger(RETRIEVAL_LOGGER)
         cause = logging.getLogger(CAUSE_LOGGER)
         state = [
-            (logger.level, logger.propagate, list(logger.handlers))
-            for logger in (retrieval, cause)
+            (logger.level, logger.propagate, list(logger.handlers)) for logger in (retrieval, cause)
         ]
         secret = "PRIVATE_PROMPT_OR_SESSION_SENTINEL"
         telemetry: dict[str, Any] = {}

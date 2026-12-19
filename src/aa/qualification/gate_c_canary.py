@@ -1731,7 +1731,9 @@ async def run_canary(
     out_dir.mkdir(parents=True, exist_ok=True)
     # Never let a previous run's READY artifact authorize this run's Gate C.
     (out_dir / "gate-c-canary-result.json").unlink(missing_ok=True)
-    (out_dir / "real-path" / "attempt-observer" / "semantic-decisions.jsonl").unlink(missing_ok=True)
+    (out_dir / "real-path" / "attempt-observer" / "semantic-decisions.jsonl").unlink(
+        missing_ok=True
+    )
     preflight_budget_s = max(1.0, float(preflight_budget_s))
     live_probe_budget_s = max(1.0, float(live_probe_budget_s))
     deadline = started + preflight_budget_s
